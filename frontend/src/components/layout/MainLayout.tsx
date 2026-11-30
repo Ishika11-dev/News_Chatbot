@@ -7,7 +7,6 @@ import { ConnectionStatusBadge } from "./ConnectionStatusBadge";
 interface MainLayoutProps {
   onToggleSidebar: () => void;
   onNewChat: () => void;
-  hasMessages: boolean;
   darkMode: boolean;
   onToggleDarkMode: () => void;
   adminFeedback: AdminActionFeedback | null;
@@ -18,7 +17,6 @@ interface MainLayoutProps {
 export const MainLayout: React.FC<MainLayoutProps> = ({
   onToggleSidebar,
   onNewChat,
-  hasMessages,
   darkMode,
   onToggleDarkMode,
   adminFeedback,
@@ -43,7 +41,7 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
           </span>
         </div>
 
-        {/* Right: Connection Status, Theme Toggle & New Chat Shortcut */}
+        {/* Right: Connection Status, Theme Toggle & New Chat */}
         <div className="flex items-center gap-2">
           <ConnectionStatusBadge />
           <button
@@ -65,16 +63,16 @@ export const MainLayout: React.FC<MainLayoutProps> = ({
               </>
             )}
           </button>
-          {hasMessages && (
-            <button
-              onClick={onNewChat}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 shadow-xs transition-colors cursor-pointer"
-              title="Start new chat"
-            >
-              <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-              <span className="hidden sm:inline">New Chat</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 shadow-xs transition-colors cursor-pointer"
+            title="Start new chat (Ctrl+K)"
+            aria-label="Start new chat"
+          >
+            <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+            <span className="hidden sm:inline">New Chat</span>
+          </button>
         </div>
       </header>
 

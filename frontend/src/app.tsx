@@ -121,10 +121,6 @@ export function App() {
         onSelectTab={setActiveTab}
         sessions={sessions}
         currentSessionId={currentSessionId}
-        onNewChat={() => {
-          startNewChat();
-          setActiveTab("chat");
-        }}
         onSelectSession={(id) => {
           selectSession(id);
           setActiveTab("chat");
@@ -144,7 +140,6 @@ export function App() {
           startNewChat();
           setActiveTab("chat");
         }}
-        hasMessages={messages.length > 0}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((prev) => !prev)}
         adminFeedback={adminFeedback}

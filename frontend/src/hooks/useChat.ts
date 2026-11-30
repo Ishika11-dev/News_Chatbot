@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import { sendChatMessage } from "../services/chatService";
+import { streamChatMessage } from "../services/chatService";
 import {
   fetchChatHistory,
   deleteChatHistory,
@@ -103,42 +103,82 @@ export function useChat() {
 
       setLoading(true);
 
+      const upsertSession = (returnedSessionId: string) => {
+        setCurrentSessionId(returnedSessionId);
+        setSessions((prev) => {
+          const exists = prev.find((s) => s.id === returnedSessionId);
+          let updated: ChatSession[];
+          if (!exists) {
+            const newSession: ChatSession = {
+              id: returnedSessionId,
+              title: cleanText.slice(0, 36) + (cleanText.length > 36 ? "..." : ""),
+              lastUpdated: Date.now(),
+            };
+            updated = [newSession, ...prev];
+          } else {
+            updated = prev.map((s) =>
+              s.id === returnedSessionId ? { ...s, lastUpdated: Date.now() } : s
+            );
+          }
+          persistSessions(updated);
+          return updated;
+        });
+      };
+
+      const assistantMessageId = generateUUID();
+      let hasCreatedAssistantMessage = false;
+
       try {
-        const response = await sendChatMessage(cleanText, activeSessionId);
-        const returnedSessionId = response.session_id || activeSessionId;
-
-        if (returnedSessionId) {
-          setCurrentSessionId(returnedSessionId);
-
-          setSessions((prev) => {
-            const exists = prev.find((s) => s.id === returnedSessionId);
-            let updated: ChatSession[];
-            if (!exists) {
-              const newSession: ChatSession = {
-                id: returnedSessionId,
-                title: cleanText.slice(0, 36) + (cleanText.length > 36 ? "..." : ""),
-                lastUpdated: Date.now(),
-              };
-              updated = [newSession, ...prev];
+        await streamChatMessage(cleanText, activeSessionId, 4, {
+          onSessionId: (returnedSessionId) => {
+            upsertSession(returnedSessionId);
+          },
+          onToken: (token) => {
+            if (!hasCreatedAssistantMessage) {
+              hasCreatedAssistantMessage = true;
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: assistantMessageId,
+                  role: "assistant",
+                  content: token,
+                  sources: [],
+                  createdAt: new Date(),
+                },
+              ]);
             } else {
-              updated = prev.map((s) =>
-                s.id === returnedSessionId ? { ...s, lastUpdated: Date.now() } : s
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMessageId
+                    ? { ...m, content: m.content + token }
+                    : m
+                )
               );
             }
-            persistSessions(updated);
-            return updated;
-          });
+          },
+          onSources: (sources) => {
+            if (hasCreatedAssistantMessage) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMessageId ? { ...m, sources } : m
+                )
+              );
+            }
+          },
+        });
+
+        if (!hasCreatedAssistantMessage) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: assistantMessageId,
+              role: "assistant",
+              content:
+                "No response was received from the server. Please check the backend logs and try again.",
+              createdAt: new Date(),
+            },
+          ]);
         }
-
-        const assistantMessage: ChatMessage = {
-          id: generateUUID(),
-          role: "assistant",
-          content: response.answer,
-          sources: response.sources ?? [],
-          createdAt: new Date(),
-        };
-
-        setMessages((prev) => [...prev, assistantMessage]);
       } catch (error) {
         console.error("Chat API error:", error);
 

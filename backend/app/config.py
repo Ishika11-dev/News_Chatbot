@@ -29,7 +29,10 @@ class Settings(BaseSettings):
     # Models & Providers (overridable via .env)
     LLM_PROVIDER: str = "gemini"
     JINA_API_KEY: str = ""  
-    GEMINI_MODEL: str = "gemini-3.8-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_FALLBACK_MODEL: str = "gemini-3.1-flash-lite"
+    GEMINI_MAX_OUTPUT_TOKENS: int = 512
+    GEMINI_THINKING_BUDGET: Optional[int] = None
     EMBEDDING_PROVIDER: str = "jina"
     EMBEDDING_MODEL_NAME: str = "jina-embeddings-v3"
     EMBEDDING_DIMENSION: int = 1024
@@ -44,7 +47,7 @@ class Settings(BaseSettings):
     INGESTION_INTERVAL_HOURS: int = 12
     CLEANUP_INTERVAL_HOURS: int = 24
     TOP_K_RETRIEVAL: int = 6
-    SIMILARITY_THRESHOLD: float = 0.35
+    SIMILARITY_THRESHOLD: float = 0.25
     MAX_ARTICLES_PER_INGEST: Optional[int] = None  # None = ingest all fresh articles from every link in feeds.yaml
     INGESTION_BATCH_SIZE: int = 16                 # Jina embedding batch size
     INGESTION_BATCH_DELAY_SECONDS: float = 1.0     # Pacing delay between batches (seconds)

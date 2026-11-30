@@ -1,4 +1,5 @@
 from typing import Optional, Iterator, List, Dict, Any
+import json
 import uuid
 from sqlalchemy.orm import Session
 
@@ -31,6 +32,7 @@ def process_chat_message(db: Session, request: ChatRequest) -> ChatResponse:
             question=request.message,
             category=request.category,
             top_k=request.top_k or 5,
+            db=db,
         )
     except Exception as e:
         result = {
@@ -66,17 +68,32 @@ def process_chat_message(db: Session, request: ChatRequest) -> ChatResponse:
 
 
 def stream_chat_message(db: Session, request: ChatRequest) -> Iterator[str]:
-    """Persists the user query and returns an SSE token stream from the RAG engine."""
+    """Persists the user query, streams SSE tokens, and saves the assistant reply."""
     session_id = request.session_id or str(uuid.uuid4())
     rag = get_rag_engine()
 
     save_chat_message(db, session_id=session_id, role="user", content=request.message)
 
-    return rag.stream_answer(
-        question=request.message,
-        category=request.category,
-        top_k=request.top_k or 5,
-    )
+    def persist_assistant_reply(answer_text: str, cited_sources: List[Dict[str, Any]]) -> None:
+        save_chat_message(
+            db,
+            session_id=session_id,
+            role="assistant",
+            content=answer_text,
+            sources=cited_sources,
+        )
+
+    def event_generator() -> Iterator[str]:
+        yield f"data: {json.dumps({'session_id': session_id})}\n\n"
+        yield from rag.stream_answer(
+            question=request.message,
+            category=request.category,
+            top_k=request.top_k or 5,
+            on_complete=persist_assistant_reply,
+            db=db,
+        )
+
+    return event_generator()
 
 
 def get_session_history(db: Session, session_id: str) -> List[Dict[str, Any]]:

@@ -37,8 +37,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ onSelectPrompt }) 
           News Intelligence Assistant
         </h2>
         <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
-          Grounded strictly in verified news from the past 30 days.
-          Answers include inline numerical citations linked directly to verified publishers.
+          Grounded strictly in verified news from the past 30 days, summarized in bullet points with direct links to each article.
         </p>
       </div>
 

@@ -1,9 +1,8 @@
 import React, { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { User, Bot, Copy, Check } from "lucide-react";
+import { User, Bot, Copy, Check, ArrowUpRight } from "lucide-react";
 import type { ChatMessage as ChatMessageType } from "../../types/chat";
-import { SourceList } from "./SourceList";
 
 interface ChatMessageProps {
   message: ChatMessageType;
@@ -55,6 +54,33 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ message }) => {
                     {children}
                   </code>
                 ),
+                a: ({ href, children }) => {
+                  const text = String(children ?? "").trim();
+                  const isArrowOnly = text === "↗" || text === "→" || text === "->";
+                  return (
+                    <a
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Open article in new tab"
+                      aria-label="Open article in new tab"
+                      className={
+                        isArrowOnly
+                          ? "inline-flex items-center justify-center ml-1.5 px-1.5 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 hover:bg-blue-600 hover:text-white dark:hover:bg-blue-500 dark:hover:text-white border border-blue-200 dark:border-blue-800 align-baseline transition-colors no-underline"
+                          : "inline-flex items-center gap-0.5 text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                      }
+                    >
+                      {isArrowOnly ? (
+                        <ArrowUpRight className="w-3 h-3" />
+                      ) : (
+                        <>
+                          <span>{children}</span>
+                          <ArrowUpRight className="w-3 h-3 inline shrink-0" />
+                        </>
+                      )}
+                    </a>
+                  );
+                },
               }}
             >
               {message.content}
@@ -73,9 +99,6 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ message }) => {
             )}
           </button>
         </div>
-
-        {/* Source List Component */}
-        <SourceList sources={message.sources || []} />
       </div>
     </div>
   );

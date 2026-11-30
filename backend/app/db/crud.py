@@ -107,6 +107,64 @@ def get_recent_articles_paginated(
     return items, total_items
 
 
+def search_articles_for_rag(
+    db: Session,
+    cutoff_timestamp: float,
+    keywords: Optional[List[str]] = None,
+    category: Optional[str] = None,
+    limit: int = 5,
+) -> List[ArticleModel]:
+    """
+    Searches recent 30-day articles in PostgreSQL by category and/or keywords.
+    Used to complement Qdrant vector retrieval for category queries and exact entity/keyword lookups.
+    """
+    query = db.query(ArticleModel).filter(
+        ArticleModel.published_timestamp >= cutoff_timestamp,
+        ArticleModel.is_expired == False,
+    )
+    if category and category.lower() != "all":
+        query = query.filter(ArticleModel.category == category)
+
+    clean_keywords = [kw.strip() for kw in (keywords or []) if kw and kw.strip()]
+    if not clean_keywords:
+        return (
+            query.order_by(desc(ArticleModel.published_timestamp))
+            .limit(limit)
+            .all()
+        )
+
+    keyword_clauses = [
+        or_(
+            ArticleModel.title.ilike(f"%{kw}%"),
+            ArticleModel.summary.ilike(f"%{kw}%"),
+            ArticleModel.content.ilike(f"%{kw}%"),
+            ArticleModel.publisher.ilike(f"%{kw}%"),
+        )
+        for kw in clean_keywords
+    ]
+    candidates = (
+        query.filter(or_(*keyword_clauses))
+        .order_by(desc(ArticleModel.published_timestamp))
+        .limit(limit * 4)
+        .all()
+    )
+
+    def _relevance_score(article: ArticleModel) -> Tuple[int, float]:
+        title_l = (article.title or "").lower()
+        body_l = f"{article.summary or ''} {article.content or ''} {article.publisher or ''}".lower()
+        hits = 0
+        for kw in clean_keywords:
+            kw_l = kw.lower()
+            if kw_l in title_l:
+                hits += 3
+            elif kw_l in body_l:
+                hits += 1
+        return (hits, float(article.published_timestamp or 0.0))
+
+    candidates.sort(key=_relevance_score, reverse=True)
+    return candidates[:limit]
+
+
 def count_recent_articles(
     db: Session,
     cutoff_timestamp: float,

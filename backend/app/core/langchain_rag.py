@@ -10,55 +10,69 @@ Features:
 """
 
 from datetime import datetime, timezone, timedelta
-from typing import List, Dict, Any, Optional, AsyncIterator
+from typing import List, Dict, Any, Optional, AsyncIterator, Callable
 from pathlib import Path
 import json
 import re
+import time
 
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough
 from qdrant_client.http import models as qmodels
+from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.core.langchain_vector_store import get_vector_store
+from app.db.crud import search_articles_for_rag
+from app.db.database import SessionLocal
+from app.utils.logger import logger
 
 
 # ==============================================================================
 # 1. LLM & Prompt Initialization
 # ==============================================================================
-def get_rag_llm(temperature: float = 0.2):
-    """Initializes Google Gemini for fast cloud generation."""
+def get_rag_llm(temperature: float = 0.2, model_override: Optional[str] = None):
+    """Initializes Google Gemini configured for low-latency RAG generation."""
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    model_name = (settings.GEMINI_MODEL ).strip()
+    model_name = (model_override or settings.GEMINI_MODEL).strip()
+    kwargs: Dict[str, Any] = {
+        "model": model_name,
+        "google_api_key": settings.GEMINI_API_KEY,
+        "max_output_tokens": settings.GEMINI_MAX_OUTPUT_TOKENS,
+        "timeout": 20,
+        "max_retries": 1,
+    }
 
-    return ChatGoogleGenerativeAI(
-        model=model_name,
-        google_api_key=settings.GEMINI_API_KEY,
-        temperature=temperature,
-    )
+    # Flash-lite models use fixed sampling defaults and reject thinking_budget=0
+    if "flash-lite" not in model_name.lower():
+        kwargs["temperature"] = temperature
+        if settings.GEMINI_THINKING_BUDGET is not None:
+            kwargs["thinking_budget"] = settings.GEMINI_THINKING_BUDGET
 
-SYSTEM_PROMPT = """You are a precise, objective News Intelligence AI assistant.
-Your goal is to answer the user's question using ONLY the provided verified news excerpts from the last 30 days.
+    return ChatGoogleGenerativeAI(**kwargs)
 
-CRITICAL RULES:
-1. STRICT GROUNDING: Answer ONLY based on the facts provided in the Context below. Do NOT assume, extrapolate, or use outside pre-training knowledge.
-2. INLINE CITATIONS: Every factual assertion in your answer MUST be cited using numerical brackets matching the source document index, for example [1] or [1][2].
-3. INSUFFICIENT INFORMATION: If the provided news excerpts do not contain sufficient verified facts to answer the question, respond EXACTLY with:
+SYSTEM_PROMPT = """You are a precise News Intelligence AI assistant.
+Answer using ONLY the verified news Context from the past 30 days.
+
+RULES:
+1. STRICT GROUNDING: Use ONLY facts in the Context. Never invent facts or URLs.
+2. FORMAT (2-3 BULLET POINTS): Summarize the news in 2 to 3 concise markdown bullet points (`- ...`), 1 short sentence per bullet (~15-25 words). End EACH bullet with `[↗](URL)` using that article's exact URL. If multiple articles exist, cover distinct updates; if only one article matches, give 2-3 distinct key takeaways from it.
+3. NO CITATIONS: Never use [1], [2] numbers or a separate sources section.
+4. INSUFFICIENT INFO: If the Context lacks facts to answer, reply EXACTLY with:
 "I do not have verified news from the past 30 days to answer this question."
-4. OBJECTIVE TONE: Summarize and explain clearly without opinion, bias, or sensationalism. Mention publishers and dates when helpful.
 """
 
 PROMPT_TEMPLATE = ChatPromptTemplate.from_messages([
     ("system", SYSTEM_PROMPT),
-    ("human", """Context (Verified News from the Past 30 Days):
+    ("human", """Context:
 {context}
 
-User Question: {question}
+Question: {question}
 
-Helpful & Factual Answer (with inline [1], [2] citations):""")
+Answer (2-3 concise bullet points, each ending with [↗](URL)):""")
 ])
 
 
@@ -113,6 +127,39 @@ def format_docs_with_citations(docs: List[Document]) -> tuple[str, List[Dict[str
     return formatted_context, sources
 
 
+def format_docs_for_bullet_links(docs: List[Document]) -> str:
+    """
+    Formats retrieved chunks into clean article context blocks with their direct URL
+    and without [1]/[2] citation numbering.
+    """
+    if not docs:
+        return "No recent news articles found for this topic."
+
+    context_parts = []
+    for doc in docs:
+        meta = doc.metadata or {}
+        title = meta.get("title", "Untitled News")
+        publisher = meta.get("publisher", "Unknown Publisher")
+        published_raw = str(meta.get("published_at", "Recent"))
+        published_at = published_raw[:10] if len(published_raw) >= 10 else published_raw
+        url = meta.get("url", "")
+        snippet = doc.page_content.strip()
+
+        if snippet.startswith(title):
+            snippet = snippet[len(title):].lstrip(" \n:-")
+        if len(snippet) > 450:
+            snippet = snippet[:450].rstrip() + "..."
+
+        context_parts.append(
+            f"Article: {title}\n"
+            f"Source: {publisher} ({published_at})\n"
+            f"URL: {url}\n"
+            f"Excerpt: {snippet}"
+        )
+
+    return "\n\n".join(context_parts)
+
+
 REFUSAL_PHRASES = [
     "do not have verified news",
     "cannot answer",
@@ -152,6 +199,64 @@ def filter_cited_sources(answer_text: str, sources: List[Dict[str, Any]]) -> Lis
 # 3. LangChain News RAG Pipeline Class
 # ==============================================================================
 
+CATEGORY_KEYWORDS = {
+    "politics": "Politics",
+    "political": "Politics",
+    "poitics": "Politics",
+    "sports": "Sports",
+    "sport": "Sports",
+    "entertainment": "Entertainment",
+    "technology": "Technology",
+    "tech": "Technology",
+    "business": "Business",
+    "economy": "Business",
+    "finance": "Business",
+    "science": "Science",
+}
+
+QUERY_STOPWORDS = {
+    "a", "about", "all", "an", "and", "any", "are", "around", "article", "articles",
+    "as", "at", "be", "brief", "by", "can", "current", "currently", "do", "give",
+    "happening", "have", "headlines", "how", "in", "info", "information", "is",
+    "it", "latest", "me", "more", "new", "news", "of", "on", "or", "please",
+    "recent", "recently", "regarding", "related", "share", "show", "some",
+    "stories", "story", "summarize", "summary", "tell", "that", "the", "this",
+    "to", "today", "top", "trending", "update", "updates", "what", "whats",
+    "which", "who", "with", "you",
+}
+
+
+def _detect_category_from_query(query: str) -> Optional[str]:
+    """Detects an explicit category intent (e.g. 'politics', 'sports') from user text."""
+    lowered = (query or "").lower()
+    if "world news" in lowered:
+        return "World News"
+    tokens = re.findall(r"[a-zA-Z]+", lowered)
+    for token in tokens:
+        if token in CATEGORY_KEYWORDS:
+            return CATEGORY_KEYWORDS[token]
+    return None
+
+
+def _extract_query_keywords(query: str, detected_category: Optional[str] = None) -> List[str]:
+    """Extracts meaningful search keywords from a user prompt."""
+    tokens = re.findall(r"[a-zA-Z0-9]+", (query or "").lower())
+    category_tokens = (
+        {k for k, v in CATEGORY_KEYWORDS.items() if v == detected_category}
+        if detected_category
+        else set()
+    )
+    if detected_category == "World News":
+        category_tokens.add("world")
+    keywords: List[str] = []
+    for token in tokens:
+        if len(token) < 2 or token in QUERY_STOPWORDS or token in category_tokens:
+            continue
+        if token not in keywords:
+            keywords.append(token)
+    return keywords
+
+
 class LangChainNewsRAG:
     """End-to-end RAG question-answering pipeline built with LangChain."""
 
@@ -165,12 +270,89 @@ class LangChainNewsRAG:
         cutoff_date = datetime.now(timezone.utc) - timedelta(days=self.retention_days)
         return cutoff_date.timestamp()
 
-    def retrieve_recent_docs(self, query: str, top_k: int = 5, category: Optional[str] = None) -> List[Document]:
+    def _retrieve_from_postgres(
+        self,
+        query: str,
+        cutoff_ts: float,
+        top_k: int,
+        category: Optional[str],
+        db: Optional[Session] = None,
+    ) -> List[Document]:
+        """Queries PostgreSQL by detected category and/or keywords for hybrid fallback."""
+        keywords = _extract_query_keywords(query, detected_category=category)
+        own_session = False
+        session = db
+        if session is None:
+            try:
+                session = SessionLocal()
+                own_session = True
+            except Exception as e:
+                logger.warning(f"[RAG] Could not open DB session for fallback: {e}")
+                return []
+
+        try:
+            # If user didn't pass keywords or category (e.g. "tell me latest news"), still return latest articles
+            articles = search_articles_for_rag(
+                db=session,
+                cutoff_timestamp=cutoff_ts,
+                keywords=keywords,
+                category=category,
+                limit=top_k,
+            )
+            # If category+keywords returned nothing, broaden keyword search across all categories
+            if not articles and keywords and category:
+                articles = search_articles_for_rag(
+                    db=session,
+                    cutoff_timestamp=cutoff_ts,
+                    keywords=keywords,
+                    category=None,
+                    limit=top_k,
+                )
+
+            docs: List[Document] = []
+            for a in articles:
+                excerpt = (a.content or a.summary or a.title or "").strip()[:700]
+                docs.append(
+                    Document(
+                        page_content=excerpt,
+                        metadata={
+                            "article_id": a.article_id,
+                            "title": a.title,
+                            "publisher": a.publisher,
+                            "published_at": a.published_at.isoformat() if a.published_at else "Recent",
+                            "published_timestamp": float(a.published_timestamp),
+                            "url": a.article_url,
+                            "category": a.category,
+                        },
+                    )
+                )
+            return docs
+        except Exception as e:
+            logger.warning(f"[RAG] PostgreSQL fallback query failed: {e}")
+            return []
+        finally:
+            if own_session and session is not None:
+                session.close()
+
+    def retrieve_recent_docs(
+        self,
+        query: str,
+        top_k: int = 5,
+        category: Optional[str] = None,
+        db: Optional[Session] = None,
+    ) -> List[Document]:
         """
         Retrieves relevant documents strictly within the 30-day retention window
-        and above the minimum similarity score threshold.
+        using Qdrant semantic search augmented with PostgreSQL category/keyword lookup.
         """
         cutoff_ts = self._get_cutoff_timestamp()
+        explicit_category = (
+            category.strip()
+            if category and category.strip().lower() not in ["all", "string", "none", "", "null"]
+            else None
+        )
+        effective_category = explicit_category or _detect_category_from_query(query)
+        keywords = _extract_query_keywords(query, detected_category=effective_category)
 
         # Build Qdrant filter for timestamp >= cutoff_ts
         conditions = [
@@ -180,32 +362,39 @@ class LangChainNewsRAG:
             )
         ]
 
-        # Only apply category filter if user passed a real category (ignoring Swagger placeholder "string" and "All")
-        if category and category.strip().lower() not in ["all", "string", "none", "", "null"]:
+        if effective_category:
             conditions.append(
                 qmodels.FieldCondition(
                     key="metadata.category",
-                    match=qmodels.MatchValue(value=category.strip())
+                    match=qmodels.MatchValue(value=effective_category)
                 )
             )
 
         qdrant_filter = qmodels.Filter(must=conditions)
+        raw_docs_with_scores = []
 
         try:
-            # Query Qdrant with filter and similarity score calculation
             raw_docs_with_scores = self.vector_store.similarity_search_with_score(
                 query=query,
                 k=top_k * 2,
                 filter=qdrant_filter
             )
         except Exception as e:
-            # Fallback to similarity search with scores if filter encounters index issues
-            print(f"[!] Qdrant filter query notice: {e}; falling back to post-filtering.")
-            raw_docs_with_scores = self.vector_store.similarity_search_with_score(query=query, k=top_k * 2)
+            logger.warning(f"[RAG] Qdrant filtered search notice: {e}; retrying unfiltered.")
+            try:
+                raw_docs_with_scores = self.vector_store.similarity_search_with_score(
+                    query=query,
+                    k=top_k * 2
+                )
+            except Exception as inner_e:
+                logger.warning(f"[RAG] Qdrant vector search failed: {inner_e}; using PostgreSQL fallback.")
 
-        # Dual-layer guarantee: strictly enforce 30-day cutoff AND similarity threshold in-memory
-        valid_docs = []
-        similarity_threshold = getattr(settings, "SIMILARITY_THRESHOLD", 0.35)
+        # Enforce 30-day cutoff and similarity threshold
+        valid_docs: List[Document] = []
+        seen_article_ids = set()
+        similarity_threshold = getattr(settings, "SIMILARITY_THRESHOLD", 0.25)
+        # Broad category queries (e.g. "recent news about politics") have lower semantic scores; accept category matches
+        is_broad_category_query = bool(effective_category and not keywords)
 
         for item in raw_docs_with_scores:
             if isinstance(item, tuple) and len(item) == 2:
@@ -213,35 +402,73 @@ class LangChainNewsRAG:
             else:
                 doc, score = item, None
 
-            # Skip irrelevant documents with low similarity score
-            if score is not None and float(score) < similarity_threshold:
+            if not is_broad_category_query and score is not None and float(score) < similarity_threshold:
                 continue
 
             ts = doc.metadata.get("published_timestamp")
-            if ts is not None and float(ts) >= cutoff_ts:
-                if score is not None:
-                    doc.metadata["score"] = round(float(score), 4)
+            if ts is not None and float(ts) < cutoff_ts:
+                continue
+
+            if effective_category and doc.metadata.get("category") != effective_category:
+                continue
+
+            art_id = doc.metadata.get("article_id") or doc.metadata.get("url")
+            if art_id and art_id in seen_article_ids:
+                continue
+            if art_id:
+                seen_article_ids.add(art_id)
+
+            if score is not None:
+                doc.metadata["score"] = round(float(score), 4)
+            valid_docs.append(doc)
+
+        # Hybrid fallback/augmentation from PostgreSQL when Qdrant has insufficient matches
+        if len(valid_docs) < top_k:
+            pg_docs = self._retrieve_from_postgres(
+                query=query,
+                cutoff_ts=cutoff_ts,
+                top_k=top_k,
+                category=effective_category,
+                db=db,
+            )
+            for doc in pg_docs:
+                art_id = doc.metadata.get("article_id") or doc.metadata.get("url")
+                if art_id and art_id in seen_article_ids:
+                    continue
+                if art_id:
+                    seen_article_ids.add(art_id)
                 valid_docs.append(doc)
-            elif ts is None:
-                if score is not None:
-                    doc.metadata["score"] = round(float(score), 4)
-                valid_docs.append(doc)
+                if len(valid_docs) >= top_k:
+                    break
 
         return valid_docs[:top_k]
 
-    def answer_question(self, question: str, top_k: int = 5, category: Optional[str] = None) -> Dict[str, Any]:
+    def answer_question(
+        self,
+        question: str,
+        top_k: int = 5,
+        category: Optional[str] = None,
+        db: Optional[Session] = None,
+    ) -> Dict[str, Any]:
         """
         Executes the LangChain RAG pipeline:
-        1. Retrieves 30-day filtered chunks above the similarity threshold.
-        2. Formats context with citation indices [1], [2].
-        3. Invokes the LLM with the strict anti-hallucination prompt.
-        4. Prunes unreferenced sources or clears them if the model refuses to answer.
+        1. Retrieves 30-day filtered chunks via Qdrant + PostgreSQL hybrid lookup.
+        2. Formats context with direct article URLs (without citation indices).
+        3. Invokes the LLM to produce bullet points with trailing arrow links.
         """
-        retrieved_docs = self.retrieve_recent_docs(query=question, top_k=top_k, category=category)
-        formatted_context, sources = format_docs_with_citations(retrieved_docs)
+        t_start = time.perf_counter()
+        retrieved_docs = self.retrieve_recent_docs(
+            query=question,
+            top_k=top_k,
+            category=category,
+            db=db,
+        )
+        t_retrieval = time.perf_counter() - t_start
+        formatted_context = format_docs_for_bullet_links(retrieved_docs)
 
         # If zero docs found, return direct standard fallback without wasting LLM tokens
         if not retrieved_docs:
+            logger.info(f"[RAG] retrieval={t_retrieval:.2f}s docs=0 (short-circuit)")
             return {
                 "question": question,
                 "answer": "I do not have verified news from the past 30 days to answer this question.",
@@ -249,48 +476,129 @@ class LangChainNewsRAG:
                 "retrieved_count": 0
             }
 
-        # Build LCEL chain
-        rag_chain = PROMPT_TEMPLATE | self.llm | StrOutputParser()
+        # Build LCEL chain with fallback if primary model hits 429/503
+        t_llm_start = time.perf_counter()
+        try:
+            rag_chain = PROMPT_TEMPLATE | self.llm | StrOutputParser()
+            response_text = rag_chain.invoke({
+                "context": formatted_context,
+                "question": question
+            }).strip()
+        except Exception as primary_err:
+            fallback_model = getattr(settings, "GEMINI_FALLBACK_MODEL", "").strip()
+            if fallback_model and fallback_model != settings.GEMINI_MODEL:
+                logger.warning(f"[RAG] Primary model '{settings.GEMINI_MODEL}' failed ({primary_err}); retrying with '{fallback_model}'.")
+                fallback_llm = get_rag_llm(model_override=fallback_model)
+                response_text = (PROMPT_TEMPLATE | fallback_llm | StrOutputParser()).invoke({
+                    "context": formatted_context,
+                    "question": question
+                }).strip()
+            else:
+                raise
 
-        response_text = rag_chain.invoke({
-            "context": formatted_context,
-            "question": question
-        }).strip()
+        if not response_text:
+            response_text = "I could not generate an answer from the retrieved news articles. Please try again."
 
-        # Clean sources: remove unreferenced citations or clear if refused
-        final_sources = filter_cited_sources(response_text, sources)
+        t_llm = time.perf_counter() - t_llm_start
+
+        logger.info(
+            f"[RAG] model={settings.GEMINI_MODEL} retrieval={t_retrieval:.2f}s "
+            f"llm={t_llm:.2f}s total={t_retrieval + t_llm:.2f}s docs={len(retrieved_docs)}"
+        )
 
         return {
             "question": question,
             "answer": response_text,
-            "sources": final_sources,
-            "retrieved_count": len(final_sources)
+            "sources": [],
+            "retrieved_count": len(retrieved_docs)
         }
 
-    def stream_answer(self, question: str, top_k: int = 5, category: Optional[str] = None):
+    def stream_answer(
+        self,
+        question: str,
+        top_k: int = 5,
+        category: Optional[str] = None,
+        on_complete: Optional[Callable[[str, List[Dict[str, Any]]], None]] = None,
+        db: Optional[Session] = None,
+    ):
         """
         Streams response tokens in SSE format:
-        yields {"token": "..."} as generated, then {"sources": [...]} at the end, and finally "[DONE]".
+        yields {"token": "..."} as generated, then {"sources": []} at the end, and finally "[DONE]".
         """
-        retrieved_docs = self.retrieve_recent_docs(query=question, top_k=top_k, category=category)
-        formatted_context, sources = format_docs_with_citations(retrieved_docs)
+        t_start = time.perf_counter()
+        retrieved_docs = self.retrieve_recent_docs(
+            query=question,
+            top_k=top_k,
+            category=category,
+            db=db,
+        )
+        t_retrieval = time.perf_counter() - t_start
+        formatted_context = format_docs_for_bullet_links(retrieved_docs)
 
         if not retrieved_docs:
-            yield f"data: {json.dumps({'token': 'I do not have verified news from the past 30 days to answer this question.'})}\n\n"
+            fallback_answer = "I do not have verified news from the past 30 days to answer this question."
+            logger.info(f"[RAG Stream] retrieval={t_retrieval:.2f}s docs=0 (short-circuit)")
+            if on_complete:
+                on_complete(fallback_answer, [])
+            yield f"data: {json.dumps({'token': fallback_answer})}\n\n"
             yield f"data: {json.dumps({'sources': []})}\n\n"
             yield "data: [DONE]\n\n"
             return
 
         rag_chain = PROMPT_TEMPLATE | self.llm | StrOutputParser()
-        full_tokens = []
-        for token in rag_chain.stream({"context": formatted_context, "question": question}):
-            full_tokens.append(token)
-            yield f"data: {json.dumps({'token': token})}\n\n"
+        full_tokens: List[str] = []
+        t_llm_start = time.perf_counter()
+        ttft: Optional[float] = None
 
-        full_text = "".join(full_tokens).strip()
-        final_sources = filter_cited_sources(full_text, sources)
+        try:
+            for token in rag_chain.stream({"context": formatted_context, "question": question}):
+                if not token:
+                    continue
+                if ttft is None:
+                    ttft = time.perf_counter() - t_llm_start
+                full_tokens.append(token)
+                yield f"data: {json.dumps({'token': token})}\n\n"
 
-        yield f"data: {json.dumps({'sources': final_sources})}\n\n"
+            full_text = "".join(full_tokens).strip()
+            if not full_text:
+                full_text = "I could not generate an answer from the retrieved news articles. Please try again."
+                yield f"data: {json.dumps({'token': full_text})}\n\n"
+
+            t_llm = time.perf_counter() - t_llm_start
+            logger.info(
+                f"[RAG Stream] model={settings.GEMINI_MODEL} retrieval={t_retrieval:.2f}s "
+                f"ttft={ttft or 0:.2f}s llm={t_llm:.2f}s total={t_retrieval + t_llm:.2f}s docs={len(retrieved_docs)}"
+            )
+        except Exception as primary_err:
+            fallback_model = getattr(settings, "GEMINI_FALLBACK_MODEL", "").strip()
+            if not full_tokens and fallback_model and fallback_model != settings.GEMINI_MODEL:
+                logger.warning(f"[RAG Stream] Primary model '{settings.GEMINI_MODEL}' failed ({primary_err}); retrying with '{fallback_model}'.")
+                try:
+                    fallback_chain = PROMPT_TEMPLATE | get_rag_llm(model_override=fallback_model) | StrOutputParser()
+                    for token in fallback_chain.stream({"context": formatted_context, "question": question}):
+                        if not token:
+                            continue
+                        if ttft is None:
+                            ttft = time.perf_counter() - t_llm_start
+                        full_tokens.append(token)
+                        yield f"data: {json.dumps({'token': token})}\n\n"
+                    full_text = "".join(full_tokens).strip()
+                    if not full_text:
+                        full_text = "I could not generate an answer from the retrieved news articles. Please try again."
+                        yield f"data: {json.dumps({'token': full_text})}\n\n"
+                except Exception as fallback_err:
+                    full_text = f"I encountered an error retrieving news: {fallback_err}"
+                    logger.error(f"[RAG Stream] fallback error after {time.perf_counter() - t_start:.2f}s: {fallback_err}")
+                    yield f"data: {json.dumps({'token': full_text})}\n\n"
+            else:
+                full_text = f"I encountered an error retrieving news: {primary_err}"
+                logger.error(f"[RAG Stream] error after {time.perf_counter() - t_start:.2f}s: {primary_err}")
+                yield f"data: {json.dumps({'token': full_text})}\n\n"
+
+        if on_complete:
+            on_complete(full_text, [])
+
+        yield f"data: {json.dumps({'sources': []})}\n\n"
         yield "data: [DONE]\n\n"
 
 

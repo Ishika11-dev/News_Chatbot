@@ -31,7 +31,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         <ChatMessage key={message.id} message={message} />
       ))}
 
-      {loading && <TypingIndicator />}
+      {loading && messages[messages.length - 1]?.role !== "assistant" && (
+        <TypingIndicator />
+      )}
 
       <div ref={bottomRef} className="h-4" />
     </div>
