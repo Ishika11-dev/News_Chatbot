@@ -17,8 +17,8 @@ import re
 import time
 
 from langchain_core.documents import Document
+from langchain_core.messages.ai import add_usage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough
 from qdrant_client.http import models as qmodels
 from sqlalchemy.orm import Session
@@ -257,6 +257,17 @@ def _extract_query_keywords(query: str, detected_category: Optional[str] = None)
     return keywords
 
 
+def _extract_usage_counts(usage_meta: Optional[Any]) -> Dict[str, int]:
+    """Normalizes LangChain usage_metadata into plain token count integers."""
+    if not usage_meta:
+        return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    return {
+        "input_tokens": int(usage_meta.get("input_tokens", 0) or 0),
+        "output_tokens": int(usage_meta.get("output_tokens", 0) or 0),
+        "total_tokens": int(usage_meta.get("total_tokens", 0) or 0),
+    }
+
+
 class LangChainNewsRAG:
     """End-to-end RAG question-answering pipeline built with LangChain."""
 
@@ -264,6 +275,7 @@ class LangChainNewsRAG:
         self.retention_days = retention_days
         self.vector_store = get_vector_store()
         self.llm = get_rag_llm()
+        self.total_tokens_used = 0
 
     def _get_cutoff_timestamp(self) -> float:
         """Returns the UTC timestamp cutoff for the retention window."""
@@ -468,49 +480,57 @@ class LangChainNewsRAG:
 
         # If zero docs found, return direct standard fallback without wasting LLM tokens
         if not retrieved_docs:
-            logger.info(f"[RAG] retrieval={t_retrieval:.2f}s docs=0 (short-circuit)")
+            logger.info(f"[RAG] retrieval={t_retrieval:.2f}s docs=0 tokens(in=0, out=0, total=0)")
             return {
                 "question": question,
                 "answer": "I do not have verified news from the past 30 days to answer this question.",
                 "sources": [],
-                "retrieved_count": 0
+                "retrieved_count": 0,
+                "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             }
 
-        # Build LCEL chain with fallback if primary model hits 429/503
+        # Invoke LLM directly (without StrOutputParser) so usage_metadata is preserved
         t_llm_start = time.perf_counter()
+        active_model = settings.GEMINI_MODEL
         try:
-            rag_chain = PROMPT_TEMPLATE | self.llm | StrOutputParser()
-            response_text = rag_chain.invoke({
+            ai_message = (PROMPT_TEMPLATE | self.llm).invoke({
                 "context": formatted_context,
-                "question": question
-            }).strip()
+                "question": question,
+            })
         except Exception as primary_err:
             fallback_model = getattr(settings, "GEMINI_FALLBACK_MODEL", "").strip()
             if fallback_model and fallback_model != settings.GEMINI_MODEL:
                 logger.warning(f"[RAG] Primary model '{settings.GEMINI_MODEL}' failed ({primary_err}); retrying with '{fallback_model}'.")
+                active_model = fallback_model
                 fallback_llm = get_rag_llm(model_override=fallback_model)
-                response_text = (PROMPT_TEMPLATE | fallback_llm | StrOutputParser()).invoke({
+                ai_message = (PROMPT_TEMPLATE | fallback_llm).invoke({
                     "context": formatted_context,
-                    "question": question
-                }).strip()
+                    "question": question,
+                })
             else:
                 raise
 
+        response_text = (getattr(ai_message, "text", None) or str(getattr(ai_message, "content", ""))).strip()
         if not response_text:
             response_text = "I could not generate an answer from the retrieved news articles. Please try again."
 
+        usage = _extract_usage_counts(getattr(ai_message, "usage_metadata", None))
+        self.total_tokens_used += usage["total_tokens"]
         t_llm = time.perf_counter() - t_llm_start
 
         logger.info(
-            f"[RAG] model={settings.GEMINI_MODEL} retrieval={t_retrieval:.2f}s "
-            f"llm={t_llm:.2f}s total={t_retrieval + t_llm:.2f}s docs={len(retrieved_docs)}"
+            f"[RAG] model={active_model} retrieval={t_retrieval:.2f}s "
+            f"llm={t_llm:.2f}s total={t_retrieval + t_llm:.2f}s docs={len(retrieved_docs)} "
+            f"tokens(in={usage['input_tokens']}, out={usage['output_tokens']}, total={usage['total_tokens']}, "
+            f"cumulative={self.total_tokens_used})"
         )
 
         return {
             "question": question,
             "answer": response_text,
             "sources": [],
-            "retrieved_count": len(retrieved_docs)
+            "retrieved_count": len(retrieved_docs),
+            "token_usage": usage,
         }
 
     def stream_answer(
@@ -523,7 +543,7 @@ class LangChainNewsRAG:
     ):
         """
         Streams response tokens in SSE format:
-        yields {"token": "..."} as generated, then {"sources": []} at the end, and finally "[DONE]".
+        yields {"token": "..."} as generated, then {"sources": []}, {"usage": {...}}, and "[DONE]".
         """
         t_start = time.perf_counter()
         retrieved_docs = self.retrieve_recent_docs(
@@ -537,21 +557,36 @@ class LangChainNewsRAG:
 
         if not retrieved_docs:
             fallback_answer = "I do not have verified news from the past 30 days to answer this question."
-            logger.info(f"[RAG Stream] retrieval={t_retrieval:.2f}s docs=0 (short-circuit)")
+            logger.info(f"[RAG Stream] retrieval={t_retrieval:.2f}s docs=0 tokens(in=0, out=0, total=0)")
             if on_complete:
                 on_complete(fallback_answer, [])
             yield f"data: {json.dumps({'token': fallback_answer})}\n\n"
             yield f"data: {json.dumps({'sources': []})}\n\n"
+            yield f"data: {json.dumps({'usage': {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0}})}\n\n"
             yield "data: [DONE]\n\n"
             return
 
-        rag_chain = PROMPT_TEMPLATE | self.llm | StrOutputParser()
         full_tokens: List[str] = []
         t_llm_start = time.perf_counter()
         ttft: Optional[float] = None
+        accumulated_usage: Optional[Any] = None
+        active_model = settings.GEMINI_MODEL
 
-        try:
-            for token in rag_chain.stream({"context": formatted_context, "question": question}):
+        def _stream_from(llm_instance):
+            nonlocal ttft, accumulated_usage
+            chain = PROMPT_TEMPLATE | llm_instance
+            for chunk in chain.stream({"context": formatted_context, "question": question}):
+                chunk_usage = getattr(chunk, "usage_metadata", None)
+                if chunk_usage:
+                    accumulated_usage = (
+                        chunk_usage
+                        if accumulated_usage is None
+                        else add_usage(accumulated_usage, chunk_usage)
+                    )
+                token = getattr(chunk, "text", None)
+                if token is None:
+                    content = getattr(chunk, "content", "")
+                    token = content if isinstance(content, str) else ""
                 if not token:
                     continue
                 if ttft is None:
@@ -559,29 +594,20 @@ class LangChainNewsRAG:
                 full_tokens.append(token)
                 yield f"data: {json.dumps({'token': token})}\n\n"
 
+        try:
+            yield from _stream_from(self.llm)
             full_text = "".join(full_tokens).strip()
             if not full_text:
                 full_text = "I could not generate an answer from the retrieved news articles. Please try again."
                 yield f"data: {json.dumps({'token': full_text})}\n\n"
-
-            t_llm = time.perf_counter() - t_llm_start
-            logger.info(
-                f"[RAG Stream] model={settings.GEMINI_MODEL} retrieval={t_retrieval:.2f}s "
-                f"ttft={ttft or 0:.2f}s llm={t_llm:.2f}s total={t_retrieval + t_llm:.2f}s docs={len(retrieved_docs)}"
-            )
         except Exception as primary_err:
             fallback_model = getattr(settings, "GEMINI_FALLBACK_MODEL", "").strip()
             if not full_tokens and fallback_model and fallback_model != settings.GEMINI_MODEL:
                 logger.warning(f"[RAG Stream] Primary model '{settings.GEMINI_MODEL}' failed ({primary_err}); retrying with '{fallback_model}'.")
+                active_model = fallback_model
+                accumulated_usage = None
                 try:
-                    fallback_chain = PROMPT_TEMPLATE | get_rag_llm(model_override=fallback_model) | StrOutputParser()
-                    for token in fallback_chain.stream({"context": formatted_context, "question": question}):
-                        if not token:
-                            continue
-                        if ttft is None:
-                            ttft = time.perf_counter() - t_llm_start
-                        full_tokens.append(token)
-                        yield f"data: {json.dumps({'token': token})}\n\n"
+                    yield from _stream_from(get_rag_llm(model_override=fallback_model))
                     full_text = "".join(full_tokens).strip()
                     if not full_text:
                         full_text = "I could not generate an answer from the retrieved news articles. Please try again."
@@ -595,10 +621,21 @@ class LangChainNewsRAG:
                 logger.error(f"[RAG Stream] error after {time.perf_counter() - t_start:.2f}s: {primary_err}")
                 yield f"data: {json.dumps({'token': full_text})}\n\n"
 
+        usage = _extract_usage_counts(accumulated_usage)
+        self.total_tokens_used += usage["total_tokens"]
+        t_llm = time.perf_counter() - t_llm_start
+        logger.info(
+            f"[RAG Stream] model={active_model} retrieval={t_retrieval:.2f}s "
+            f"ttft={ttft or 0:.2f}s llm={t_llm:.2f}s total={t_retrieval + t_llm:.2f}s docs={len(retrieved_docs)} "
+            f"tokens(in={usage['input_tokens']}, out={usage['output_tokens']}, total={usage['total_tokens']}, "
+            f"cumulative={self.total_tokens_used})"
+        )
+
         if on_complete:
             on_complete(full_text, [])
 
         yield f"data: {json.dumps({'sources': []})}\n\n"
+        yield f"data: {json.dumps({'usage': usage})}\n\n"
         yield "data: [DONE]\n\n"
 
 
