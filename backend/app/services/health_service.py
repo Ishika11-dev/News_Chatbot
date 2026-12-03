@@ -11,7 +11,7 @@ from app.db.models import ArticleModel
 def _check_postgres(db: Session) -> Dict[str, Any]:
     """Verifies active database connectivity via a lightweight query."""
     try:
-        db.execute(text("SELECT 1"))
+        db.execute(text("SELECT 1")) # execute select1 query if it returns true then postgres is connected
         return {"connected": True, "error": None}
     except Exception as e:
         return {"connected": False, "error": str(e)}
@@ -21,7 +21,7 @@ def _check_qdrant() -> Dict[str, Any]:
     """Verifies active Qdrant vector database connectivity."""
     try:
         client = get_qdrant_client()
-        client.get_collections()
+        client.get_collections()#returns collection metadata
         return {"connected": True, "error": None}
     except Exception as e:
         return {"connected": False, "error": str(e)}

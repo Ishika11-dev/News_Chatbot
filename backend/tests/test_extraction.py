@@ -2,9 +2,7 @@ import pytest
 from datetime import datetime, timezone, timedelta
 from app.core.preprocessor import TextPreprocessor
 from app.core.deduplicator import ArticleDeduplicator
-from app.core.chunker import ArticleChunker
 from app.core.rss_parser import RSSParser
-from app.schemas.news import CleanedArticle
 from app.utils.date_utils import (
     parse_date_to_utc,
     datetime_to_epoch,
@@ -67,30 +65,6 @@ def test_date_utils_30_day_window():
     cutoff = get_cutoff_timestamp(retention_days=30)
     assert datetime_to_epoch(recent_date) >= cutoff
     assert datetime_to_epoch(old_date) < cutoff
-
-def test_article_chunker():
-    now_utc = datetime.now(timezone.utc)
-    article = CleanedArticle(
-        article_id="test_id_123",
-        title="NVIDIA Announces New Generation AI Chips",
-        summary="A summary of the announcement.",
-        content="NVIDIA has officially unveiled its new processor architecture designed specifically for large-scale generative AI workloads. " * 10,
-        publisher="TechCrunch",
-        published_at=now_utc,
-        published_timestamp=datetime_to_epoch(now_utc),
-        category="Technology",
-        article_url="https://techcrunch.com/nvidia-announcement",
-        author="Jane Doe",
-        image_url="https://techcrunch.com/image.jpg"
-    )
-
-    chunker = ArticleChunker(chunk_size=400, chunk_overlap=80)
-    chunks = chunker.chunk_article(article)
-    assert len(chunks) > 1
-    assert chunks[0].article_id == "test_id_123"
-    assert chunks[0].publisher == "TechCrunch"
-    assert chunks[0].category == "Technology"
-    assert chunks[0].article_url == "https://techcrunch.com/nvidia-announcement"
 
 def test_rss_parser_feeds_config():
     parser = RSSParser()

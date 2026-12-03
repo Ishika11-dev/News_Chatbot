@@ -10,7 +10,7 @@ router = APIRouter(prefix="/api/chat", tags=["Chat & RAG"])
 
 @router.post("", response_model=ChatResponse)
 def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
-    """Receives user query, runs 30-day RAG retrieval, and generates grounded answer with citations."""
+    """Receives user query, runs 30-day RAG retrieval, and generates grounded answer."""
     return chat_controller.handle_chat(db=db, request=request)
 
 @router.post("/stream")

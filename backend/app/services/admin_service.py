@@ -22,28 +22,65 @@ def _normalize_categories(
 def trigger_ingestion(
     categories: Optional[Union[str, List[str]]] = None,
 ) -> Dict[str, Any]:
-    """Manually runs the news ingestion pipeline (optionally scoped to categories)."""
-    normalized = _normalize_categories(categories)
-    stats = scheduler_manager.run_ingestion_pipeline(categories=normalized)
-    return {
-        "status": "COMPLETED",
-        "message": (
-            f"Manual ingestion finished for categories: {', '.join(normalized)}."
-            if normalized
-            else "Manual ingestion finished."
-        ),
-        "stats": stats,
-    }
 
+    normalized = _normalize_categories(categories)
+
+    try:
+        stats = scheduler_manager.run_ingestion_pipeline(
+            categories=normalized
+        )
+
+        # Determine status from actual pipeline statistics
+        successful = stats.get("successful", 0)
+        failed = stats.get("failed", 0)
+
+        if failed == 0 and successful > 0:
+            status = "SUCCESS"
+        elif successful > 0 and failed > 0:
+            status = "PARTIAL_SUCCESS"
+        else:
+            status = "FAILED"
+
+        return {
+            "status": status,
+            "message": "Manual ingestion finished.",
+            "stats": stats,
+        }
+
+    except Exception as e:
+        return {
+            "status": "FAILED",
+            "message": "Manual ingestion failed.",
+            "error": str(e),
+        }
 
 def trigger_cleanup() -> Dict[str, Any]:
-    """Manually runs the 30-day retention cleanup routine and returns results."""
-    result = scheduler_manager.run_cleanup_pipeline()
-    return {
-        "status": "COMPLETED",
-        "message": "30-day retention cleanup finished.",
-        "result": result,
-    }
+
+    try:
+        result = scheduler_manager.run_cleanup_pipeline()
+
+        successful = result.get("successful", 0)
+        failed = result.get("failed", 0)
+
+        if failed == 0 and successful > 0:
+            status = "SUCCESS"
+        elif successful > 0 and failed > 0:
+            status = "PARTIAL_SUCCESS"
+        else:
+            status = "FAILED"
+
+        return {
+            "status": status,
+            "message": "30-day retention cleanup finished.",
+            "result": result,
+        }
+
+    except Exception as e:
+        return {
+            "status": "FAILED",
+            "message": "30-day retention cleanup failed.",
+            "error": str(e),
+        }
 
 
 def get_configured_feeds() -> Dict[str, Any]:
