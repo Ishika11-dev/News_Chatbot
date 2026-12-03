@@ -1,291 +1,295 @@
-# AI-Powered News Intelligence Chatbot: Backend & RAG Architecture Documentation
+# AI-Powered News Intelligence Chatbot: Backend, Ingestion & RAG Documentation
 
 > **Version:** 1.0.0  
-> **Framework:** FastAPI | LangChain | Qdrant | Google Gemini  
-> **Last Updated:** November 2026
+> **Stack:** FastAPI | LangChain | Qdrant (`1024`-dim) | PostgreSQL | Jina AI (`jina-embeddings-v3`) | Google Gemini  
+> **Directory:** `backend/`
 
 ---
 
 ## Table of Contents
-1. [Executive Summary](#1-executive-summary)
-2. [Project Architecture & Directory Layout](#2-project-architecture--directory-layout)
-3. [End-to-End API Architecture & Call Flow](#3-end-to-end-api-architecture--call-flow)
-   - [API Request Lifecycle Diagram](#api-request-lifecycle-diagram)
-   - [Route Handlers, Schemas & Database Calls](#route-handlers-schemas--database-calls)
-4. [LangChain RAG Architecture & Implementation](#4-langchain-rag-architecture--implementation)
-   - [RAG Architecture Diagram](#rag-architecture-diagram)
-   - [Phase-by-Phase Component Breakdown](#phase-by-phase-component-breakdown)
-   - [Strict 30-Day Retention & Anti-Hallucination Design](#strict-30-day-retention--anti-hallucination-design)
-5. [Database Layer & Data Models](#5-database-layer--data-models)
-6. [Automated Scheduler & Retention Management](#6-automated-scheduler--retention-management)
-7. [Configuration & Environment Variables](#7-configuration--environment-variables)
-8. [CLI Commands & Verification Runbook](#8-cli-commands--verification-runbook)
+1. [Implementation Approach & Design Principles](#1-implementation-approach--design-principles)
+2. [Tech Stack](#2-tech-stack)
+3. [Directory Structure](#3-directory-structure)
+4. [Architecture & Workflow Diagrams](#4-architecture--workflow-diagrams)
+   - [System Layering & Module Graph](#system-layering--module-graph)
+   - [Ingestion & Retention Workflow](#ingestion--retention-workflow)
+   - [Hybrid RAG & SSE Streaming Workflow](#hybrid-rag--sse-streaming-workflow)
+5. [Workflow Call Matrix (Which File Calls Which)](#5-workflow-call-matrix-which-file-calls-which)
+6. [Modular Ingestion Package (`app/ingestion/`)](#6-modular-ingestion-package-appingestion)
+7. [Vector Store & Hybrid RAG Engine (`app/core/`)](#7-vector-store--hybrid-rag-engine-appcore)
+8. [Database Layer & Models (`app/db/`)](#8-database-layer--models-appdb)
+9. [Scheduler, Config & API Reference](#9-scheduler-config--api-reference)
+10. [CLI Runbook & Verification Tests](#10-cli-runbook--verification-tests)
 
 ---
 
-## 1. Executive Summary
+## 1. Implementation Approach & Design Principles
 
-The **AI-Powered News Intelligence Chatbot** is an enterprise-grade backend engineered to scrape, process, index, and query up-to-the-minute global news from curated RSS feeds.
+The backend uses a **4-layer modular architecture** separating HTTP transport, request orchestration, domain services, and AI/database engines:
 
-### Key Capabilities:
-- **Strict 30-Day Time Horizon:** Enforces a rigid 30-day temporal cutoff. News older than 30 days is automatically purged from both the vector store and the relational database, preventing outdated answers.
-- **LangChain-Native RAG:** Built entirely on top of the modern **LangChain** ecosystem (`langchain-core`, `langchain-ollama`, `langchain-google-genai`, `langchain-qdrant`, and `langchain-text-splitters`).
-- **Local Ollama LLM + Gemini Embeddings:** Runs inference locally via **Ollama** (`ChatOllama`, e.g. `qwen3:4b`), completely free of per-token API charges for chat, while retaining Google Gemini 3072-dimensional embeddings for semantic retrieval.
-- **Resilient Multi-Engine Storage:** Features automatic fallback from PostgreSQL to a local SQLite database, alongside an on-disk embedded Qdrant vector database using Google's 3072-dimensional `gemini-embedding-001` model.
+`API Routers (app/api/)` $\rightarrow$ `Controllers (app/controllers/)` $\rightarrow$ `Services (app/services/)` $\rightarrow$ `Core Engines & DB (app/core/, app/ingestion/, app/db/)`
+
+### Key Design Decisions
+- **Clean RSS Summary Ingestion (Zero Web Scraping):** Instead of scraping full webpages, `ContentExtractor` extracts clean, HTML-stripped titles and executive summaries directly from RSS XML entries (~600–800 chars, ~55–65 tokens/article). This eliminates cookie walls, scraping timeouts, and ad boilerplate while indexing all 15 configured feeds within ~10k tokens on an initial sync.
+- **Deterministic SHA-256 Deduplication:** Tracking parameters (`utm_*`, `fbclid`, `gclid`, `ref`, etc.) are stripped from URLs and hashed with SHA-256 into `article_id`. Existing IDs in PostgreSQL are queried *before* embedding so duplicate articles consume zero Jina API tokens.
+- **Resilient Cloud Embeddings (`RobustJinaEmbeddings`):** Calls `https://api.jina.ai/v1/embeddings` (`jina-embeddings-v3`, 1024 dimensions) in paced batches (`16` chunks, `1.0s` delay), tracks exact `usage.total_tokens`, honors HTTP `429` `Retry-After` headers, applies exponential backoff + jitter on transient errors (`429`, `5xx`, timeouts), and fails fast on `400/401/403/404`.
+- **Transactional Sync Guard:** `scheduler.py` embeds and writes chunks to Qdrant **first**. If Qdrant returns `0` stored chunks or raises an exception, SQL insertion is aborted and rolled back so PostgreSQL never holds orphaned article metadata.
+- **Hybrid 30-Day RAG Retrieval:** Combines Qdrant semantic search (`published_timestamp >= cutoff` and `score >= 0.25`) with a PostgreSQL keyword/category fallback (`search_articles_for_rag`) whenever Qdrant returns fewer than `top_k` matches.
+- **Strict Grounding & Model Resilience:** Gemini outputs 2–3 concise markdown bullets ending with `[↗](URL)`, returns a standard refusal with `0` LLM tokens when no 30-day context matches, logs exact input/output/total tokens, and automatically retries with `GEMINI_FALLBACK_MODEL` if the primary model fails.
+- **Strict PostgreSQL Policy:** `database.py` verifies PostgreSQL connectivity at startup (`init_db()`) and aborts with a `RuntimeError` if unreachable—preventing silent SQLite fallback.
 
 ---
 
-## 2. Project Architecture & Directory Layout
+## 2. Tech Stack
 
-The backend follows a modular, layer-separated structure:
+| Layer | Technologies |
+| :--- | :--- |
+| **Web Framework** | `fastapi`, `uvicorn[standard]`, `pydantic`, `pydantic-settings`, `python-multipart` |
+| **RAG & LLMs** | `langchain`, `langchain-core`, `langchain-community`, `langchain-google-genai`, `langchain-qdrant` |
+| **Models** | LLM: `gemini-3.5-flash-lite` (fallback: `gemini-3.1-flash-lite`) \| Embeddings: Jina `jina-embeddings-v3` (`1024`-dim) |
+| **Vector Store** | `qdrant-client` (Cosine distance, local `backend/data/qdrant/` or remote `QDRANT_URL`) |
+| **Relational DB** | `sqlalchemy` 2.x, `psycopg[binary]` (PostgreSQL) |
+| **Ingestion & Jobs** | `feedparser`, `beautifulsoup4`, `python-dateutil`, `pyyaml`, `requests`, `apscheduler` |
+| **Testing** | `pytest` |
+
+---
+
+## 3. Directory Structure
 
 ```text
 backend/
-│
-├── main.py                          # FastAPI application entry point, lifespan, & CLI verification
-├── feeds.yaml                       # 11 Curated RSS feeds categorized across Tech, Business, World, Science
-├── requirements.txt                 # Pinned dependencies (FastAPI, LangChain, Qdrant, Google GenAI, etc.)
+├── main.py                              # FastAPI app, CORS, lifespan (init_db + scheduler + RAG warm-up)
+├── feeds.yaml                           # 15 RSS feeds across 7 categories
+├── requirements.txt                     # Runtime & test dependencies
+├── test_phase2.py                       # Standalone Phase 2 ingestion script
 │
 ├── app/
-│   ├── config.py                    # Pydantic Settings reading .env with automatic defaults
+│   ├── config.py                        # Pydantic Settings reading root & backend .env
 │   │
-│   ├── api/                         # Presentation Layer (HTTP Request/Response Handlers)
-│   │   ├── routes_chat.py           # POST /api/chat, POST /api/chat/stream, GET /api/chat/history/{id}
-│   │   ├── routes_news.py           # GET /api/news, GET /api/news/categories
-│   │   ├── routes_health.py         # GET /api/health, GET /api/stats
-│   │   └── routes_admin.py          # POST /api/admin/trigger-ingest, POST /api/admin/trigger-cleanup
+│   ├── api/                             # FastAPI APIRouter HTTP endpoints
+│   │   ├── routes_chat.py               # POST /api/chat, /stream, GET/DELETE /history/{session_id}
+│   │   ├── routes_news.py               # GET /api/news, /trending, /categories
+│   │   ├── routes_admin.py              # POST /api/admin/trigger-ingest, /trigger-cleanup, GET /feeds
+│   │   └── routes_health.py             # GET /api/health, /api/stats
 │   │
-│   ├── ingestion/                   # Modular News Ingestion Package (Single Source of Truth)
-│   │   ├── feed_fetcher.py          # RSS feed discovery, YAML config loading, HTTP fetch
-│   │   ├── content_extractor.py     # Clean RSS title and executive summary extractor
-│   │   ├── text_cleaner.py          # HTML sanitization and whitespace normalization
-│   │   ├── date_utils.py            # UTC date parsing & 30-day retention gate validation
-│   │   ├── deduplicator.py          # Tracking parameter stripping & SHA-256 deduplication
-│   │   ├── document_builder.py      # Standardized LangChain Document assembly
-│   │   ├── chunker.py               # 700-char chunks with 100 overlap & chunk_id metadata
-│   │   └── pipeline.py              # Unified NewsIngestionPipeline orchestrator
+│   ├── controllers/                     # Thin HTTP-to-service delegation
+│   │   ├── chat_controller.py
+│   │   ├── news_controller.py
+│   │   ├── admin_controller.py
+│   │   └── health_controller.py
 │   │
-│   ├── core/                        # Business Logic & RAG Intelligence Engine
-│   │   ├── langchain_vector_store.py# Qdrant client singleton, 384-dim BGE embeddings, collection management
-│   │   ├── langchain_rag.py         # LCEL RAG chain, time-filtered retriever, citations, anti-hallucination prompt
-│   │   └── scheduler.py             # APScheduler jobs for hourly news sync and daily 30-day purge
+│   ├── services/                        # Application use-case orchestration
+│   │   ├── chat_service.py              # Singleton RAG init, DB message persistence, SSE generator
+│   │   ├── news_service.py              # Article serialization, pagination math, category derivation
+│   │   ├── admin_service.py             # Category normalization & scheduler pipeline triggers
+│   │   └── health_service.py            # Live Postgres/Qdrant probes & 30-day vector/article stats
 │   │
-│   ├── db/                          # Persistence Layer (Relational Storage)
-│   │   ├── database.py              # SQLAlchemy engine initialization with SQLite auto-fallback
-│   │   ├── models.py                # Database tables: articles, ingestion_logs, chat_sessions, chat_messages
-│   │   └── crud.py                  # Database queries: deduplication checks, message logging, article expiry
+│   ├── core/                            # Core AI, Vector, and Scheduling Engines
+│   │   ├── langchain_rag.py             # LangChainNewsRAG (Qdrant + PG hybrid retrieval, Gemini, SSE)
+│   │   ├── langchain_vector_store.py    # Qdrant singleton, RobustJinaEmbeddings, batched add_documents_to_qdrant
+│   │   ├── scheduler.py                 # NewsSchedulerManager (APScheduler 12h ingest + 00:00 UTC cleanup)
+│   │   ├── deduplicator.py              # Legacy helper (used only by tests/test_extraction.py)
+│   │   ├── preprocessor.py              # Legacy helper (used only by tests/test_extraction.py)
+│   │   └── rss_parser.py                # Legacy helper (used only by tests/test_extraction.py)
 │   │
-│   ├── schemas/                     # Validation Layer (Pydantic DTOs)
-│   │   ├── chat.py                  # ChatRequest, ChatResponse, SourceCitation
-│   │   └── news.py                  # CleanedArticle, ArticleChunk, IngestionStats
+│   ├── ingestion/                       # Active Modular Ingestion Package
+│   │   ├── __init__.py                  # Package exports
+│   │   ├── feed_fetcher.py              # Loads feeds.yaml & fetches XML via requests + feedparser
+│   │   ├── deduplicator.py              # canonicalize_url, generate_article_id (SHA-256), ArticleDeduplicator
+│   │   ├── date_utils.py                # parse_date_to_utc (TZINFOS/FEED_TIMEZONES) & 30-day gate
+│   │   ├── text_cleaner.py              # BeautifulSoup HTML tag removal & whitespace normalization
+│   │   ├── content_extractor.py         # Clean RSS title + executive summary extraction
+│   │   ├── document_builder.py          # Constructs LangChain Document with standardized metadata
+│   │   ├── chunker.py                   # RecursiveCharacterTextSplitter (700/100) + chunk_id
+│   │   └── pipeline.py                  # NewsIngestionPipeline orchestrator
 │   │
-│   └── utils/                       # Supporting Helpers
-│       ├── date_utils.py            # UTC date parsing, ISO-8601 formatting, epoch conversion
-│       └── logger.py                # Structured console and file logger
+│   ├── db/                              # Persistence Layer
+│   │   ├── database.py                  # SQLAlchemy engine, SessionLocal, strict init_db()
+│   │   ├── models.py                    # ArticleModel, IngestionLogModel, ChatSessionModel, ChatMessageModel
+│   │   └── crud.py                      # Dedup IDs, save/delete articles, paginated & RAG search, chat CRUD
+│   │
+│   ├── schemas/                         # Pydantic DTOs
+│   │   ├── chat.py                      # ChatRequest, ChatResponse, SourceCitation
+│   │   └── news.py                      # FeedConfig, RawArticle, CleanedArticle, ArticleChunk, IngestionStats
+│   │
+│   └── utils/
+│       ├── date_utils.py                # Shared UTC parsing, ISO formatting, cutoff helper
+│       └── logger.py                    # Application logger ("news_intelligence")
 │
-└── data/                            # Persistent On-Disk Storage (Git-Ignored)
-    ├── qdrant/                      # Embedded Qdrant vector database (SQLite + HNSW storage)
-    └── news.db                      # Local SQLite database (fallback for chat history and news metadata)
+└── tests/
+    ├── test_ingestion_modules.py        # 14 unit tests for app/ingestion/*
+    ├── test_rag.py                      # 5 unit tests for RAG citations, refusal guard, retrieval
+    ├── test_extraction.py               # 6 unit tests for date window & legacy helpers
+    └── verify_ingestion_integration.py  # End-to-end integration test script
 ```
 
 ---
 
-## 3. End-to-End API Architecture & Call Flow
+## 4. Architecture & Workflow Diagrams
 
-### API Request Lifecycle Diagram
+### System Layering & Module Graph
 
-The following sequence diagram illustrates how an incoming user query moves across the API layer, Pydantic schemas, LangChain RAG pipeline, Qdrant vector store, and database.
+```mermaid
+flowchart TD
+    MAIN["main.py (FastAPI + Lifespan)"] --> API["app/api/routes_*.py"]
+    MAIN --> DB_INIT["app/db/database.py (init_db)"]
+    MAIN --> SCHED["app/core/scheduler.py (APScheduler)"]
+    MAIN --> WARM["chat_service.get_rag_engine()"]
+
+    API --> CTRL["app/controllers/*_controller.py"]
+    CTRL --> SVC["app/services/*_service.py"]
+
+    SVC -->|chat_service| RAG["app/core/langchain_rag.py"]
+    SVC -->|chat_service, news_service| CRUD["app/db/crud.py"]
+    SVC -->|admin_service| SCHED
+    SVC -->|health_service| VS["app/core/langchain_vector_store.py"]
+
+    RAG --> VS
+    RAG --> CRUD
+    SCHED --> ING["app/ingestion/pipeline.py"]
+    SCHED --> VS
+    SCHED --> CRUD
+    VS --> QDRANT[("Qdrant Vector DB")]
+    CRUD --> PG[("PostgreSQL DB")]
+```
+
+### Ingestion & Retention Workflow
+
+```mermaid
+flowchart TD
+    START["Trigger (12h Interval or POST /api/admin/trigger-ingest)"] --> IDS["crud.get_existing_article_ids(db)"]
+    IDS --> PIPE["NewsIngestionPipeline.fetch_articles_as_documents()"]
+
+    subgraph INGEST_PKG["app/ingestion/"]
+        PIPE --> FF["FeedFetcher: load feeds.yaml & fetch XML"]
+        FF --> DEDUP["deduplicator: canonicalize_url + SHA-256 ID"]
+        DEDUP -->|Skip if in seen_ids| DATE["date_utils: parse_date_to_utc + is_within_retention_window(30d)"]
+        DATE -->|Drop missing/expired| EXT["ContentExtractor: clean_html title & summary"]
+        EXT --> BUILD["DocumentBuilder: attach metadata"]
+        BUILD --> CHUNK["ArticleChunker: RecursiveCharacterTextSplitter (700/100) + chunk_id"]
+    end
+
+    CHUNK --> ADDQ["add_documents_to_qdrant (batch_size=16, delay=1.0s)"]
+    ADDQ --> JINA["RobustJinaEmbeddings (usage tokens, Retry-After, backoff+jitter)"]
+    JINA --> QDRANT[("Qdrant (news_articles, 1024d Cosine)")]
+    QDRANT -->|stored_count > 0| SAVE["crud.save_articles(db) & log_ingestion(db)"]
+    QDRANT -->|stored_count == 0 or error| ROLLBACK["db.rollback() & log FAILED"]
+```
+
+### Hybrid RAG & SSE Streaming Workflow
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User as Client / Frontend
-    participant Main as main.py (FastAPI App)
-    participant Route as routes_chat.py
-    participant DB as SQLite / PostgreSQL (crud.py)
+    actor Client as Frontend / API Client
+    participant Route as routes_chat.py -> chat_controller.py
+    participant Svc as chat_service.py
+    participant CRUD as db/crud.py
     participant RAG as langchain_rag.py (LangChainNewsRAG)
-    participant Qdrant as Qdrant Vector Store
-    participant Gemini as Google Gemini 3.8 Flash
+    participant Qdrant as QdrantVectorStore
+    participant LLM as Google Gemini (Primary / Fallback)
 
-    User->>Main: POST /api/chat {"message": "Nvidia investigation?", "session_id": "s1"}
-    Main->>Route: Validate request with ChatRequest schema
-    Route->>DB: save_chat_message(session_id="s1", role="user")
-    Route->>RAG: answer_question(question, top_k=5)
-    
-    rect rgb(240, 245, 255)
-        note right of RAG: RAG Retrieval & Prompt Construction
-        RAG->>Qdrant: similarity_search(query, filter: published_timestamp >= cutoff)
-        Qdrant-->>RAG: Return top matching Document chunks
-        RAG->>RAG: format_docs_with_citations(chunks) -> numbered context [1], [2]
-        RAG->>Gemini: Invoke LCEL Chain (System Prompt + Formatted Context + Query)
-        Gemini-->>RAG: Grounded answer with citations [1], [2]
+    Client->>Route: POST /api/chat/stream (ChatRequest)
+    Route->>Svc: stream_chat_message(db, request)
+    Svc->>CRUD: save_chat_message(session_id, role="user", content)
+    Svc-->>Client: SSE data: {"session_id": "..."}
+
+    Svc->>RAG: stream_answer(question, category, top_k, on_complete, db)
+    RAG->>RAG: _detect_category_from_query() & _extract_query_keywords()
+    RAG->>Qdrant: similarity_search_with_score(k=top_k*2, filter: timestamp>=30d & category)
+    Qdrant-->>RAG: Scored chunks (filtered by score >= 0.25 & deduplicated)
+
+    opt Fewer than top_k docs found
+        RAG->>CRUD: search_articles_for_rag(keywords, category, cutoff_ts)
+        CRUD-->>RAG: Ranked PostgreSQL fallback articles
     end
 
-    RAG-->>Route: Return {"answer": "...", "sources": [...]}
-    Route->>DB: save_chat_message(session_id="s1", role="assistant", sources=sources)
-    Route-->>User: HTTP 200 JSON ChatResponse (Answer + Structured Source Cards)
+    alt 0 documents retrieved
+        RAG-->>Client: SSE data: {"token": "I do not have verified news from the past 30 days..."}
+    else Documents retrieved
+        RAG->>LLM: PROMPT_TEMPLATE | llm (stream tokens)
+        loop Streaming chunks
+            LLM-->>RAG: Token chunk + usage_metadata
+            RAG-->>Client: SSE data: {"token": "..."}
+        end
+        opt Primary fails before first token
+            RAG->>LLM: Retry with GEMINI_FALLBACK_MODEL
+        end
+    end
+
+    RAG->>Svc: on_complete(full_text, [])
+    Svc->>CRUD: save_chat_message(session_id, role="assistant", content)
+    RAG-->>Client: SSE data: {"sources": []}, {"usage": {...}}, [DONE]
 ```
 
 ---
 
-### Route Handlers, Schemas & Database Calls
+## 5. Workflow Call Matrix (Which File Calls Which)
 
-#### 1. Chat & Streaming Endpoints (`app/api/routes_chat.py`)
-- **`POST /api/chat`**:
-  - **Schema:** Validates input with `ChatRequest` (`message`, `session_id`, `category`, `top_k`).
-  - **DB Action:** Calls `save_chat_message()` to persist the user's prompt in `chat_messages`.
-  - **Core Call:** Invokes `LangChainNewsRAG().answer_question()`.
-  - **DB Action:** Persists the assistant's answer and cited sources in `chat_messages`.
-  - **Response:** Formats output into `ChatResponse` with a list of `SourceCitation` objects.
-- **`POST /api/chat/stream`**:
-  - Uses FastAPI `StreamingResponse` with `media_type="text/event-stream"`.
-  - Calls `LangChainNewsRAG().stream_answer()`.
-  - Yields real-time Server-Sent Events: `data: {"token": "..."}`, followed by `data: {"sources": [...]}`, ending with `data: [DONE]`.
-- **`GET /api/chat/history/{session_id}`**:
-  - Queries `ChatMessageModel` ordered chronologically by `created_at` to restore conversation threads.
-
-#### 2. News Exploration Endpoints (`app/api/routes_news.py`)
-- **`GET /api/news`**:
-  - Parameters: `category` (optional), `limit` (default: 20), `offset` (default: 0).
-  - Calculates the 30-day cutoff using `get_cutoff_timestamp()`.
-  - Calls `get_recent_articles(db, cutoff_timestamp, category)` to query unexpired articles from the database.
-- **`GET /api/news/categories`**:
-  - Returns active categories configured across the RSS feeds (`Technology`, `Business`, `World News`, `Politics`, `Science`).
-
-#### 3. Health & Analytics Endpoints (`app/api/routes_health.py`)
-- **`GET /api/health`**:
-  - Returns service status `HEALTHY`, timestamp, and current version.
-- **`GET /api/stats`**:
-  - Queries `ArticleModel` for total active articles within the 30-day retention window.
-  - Queries the Qdrant client for collection status (`green`) and exact indexed vector count.
-
-#### 4. Administrative Control (`app/api/routes_admin.py`)
-- **`POST /api/admin/trigger-ingest`**:
-  - Manually executes `scheduler_manager.run_ingestion_pipeline()`.
-  - Returns count of newly fetched and stored articles.
-- **`POST /api/admin/trigger-cleanup`**:
-  - Manually executes `scheduler_manager.run_cleanup_pipeline()`.
-  - Purges vectors and database rows older than 30 days.
-
----
-
-## 4. LangChain RAG Architecture & Implementation
-
-### RAG Architecture Diagram
-
-The diagram below outlines the dual-track RAG system: the automated ingestion flow on the left and the user query flow on the right.
-
-```mermaid
-flowchart TD
-    subgraph INGESTION["1. Modular Ingestion Pipeline (app/ingestion/)"]
-        A["feeds.yaml (11 RSS Feeds)"] -->|FeedFetcher| B["Raw Feed Entries"]
-        B --> C["text_cleaner.py & content_extractor.py (Clean RSS Summary)"]
-        C --> D["deduplicator.py (Canonicalization & SHA-256 ID)"]
-        D -->|date_utils.py (Filter: date >= 30d cutoff)| E["document_builder.py (LangChain Documents)"]
-        E -->|chunker.py (RecursiveSplitter)| F["Chunked Documents (chunk_size=700, overlap=100)"]
-    end
-
-    subgraph STORAGE["2. Vector Storage & Indexing (langchain_vector_store.py)"]
-        F -->|GoogleGenerativeAIEmbeddings| G["gemini-embedding-001 (3072 Dimensions)"]
-        G --> H["Qdrant Local Vector Store (news_articles)"]
-        E -.->|save_articles| SQL[("Relational DB (SQLite/Postgres)")]
-    end
-
-    subgraph QUERY["3. RAG Retrieval & Generation (langchain_rag.py)"]
-        I["User Question"] --> J["LangChainNewsRAG"]
-        J --> K["30-Day Cutoff Filter (published_timestamp >= now - 30d)"]
-        K -->|Qdrant Vector Search| H
-        H -->|Top-K Chunks| L["format_docs_with_citations"]
-        L --> M["Numbered Context: [1], [2], [3] + Deduplicated Sources"]
-        M --> N["Strict Anti-Hallucination PromptTemplate"]
-        N --> O["ChatGoogleGenerativeAI (gemini-3.8-flash)"]
-        O --> P["StrOutputParser"]
-        P --> Q["Structured Response (Grounded Answer + Citations)"]
-    end
-```
-
----
-
-### Phase-by-Phase Component Breakdown
-
-#### Ingestion Architecture (`app/ingestion/`)
-- **RSS Parsing:** Reads feeds from `feeds.yaml` using `FeedFetcher`.
-- **Sanitization:** `text_cleaner.py` strips script, style, iframe, and advertising tags using `BeautifulSoup`.
-- **Extraction:** `content_extractor.py` extracts dense, high-signal titles and executive summaries directly from RSS entry payloads with zero web scraping overhead.
-- **Deduplication:** `deduplicator.py` strips tracking parameters (`utm_*`, `fbclid`, `ref`) and hashes canonical URLs with SHA-256.
-- **Document Creation:** `document_builder.py` wraps content into standardized `langchain_core.documents.Document`.
-- **Chunking:** `chunker.py` splits documents with `chunk_size=700` and `chunk_overlap=100`, tagging each chunk with `chunk_id`.
-
-#### Phase 3: LangChain Vector Store (`app/core/langchain_vector_store.py`)
-- **Embeddings Model:** `GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")`, producing **3072-dimensional** vectors.
-- **Qdrant Singleton Client:** Local file-based Qdrant instances lock disk storage exclusively. A singleton `_qdrant_client` guarantees that multiple threads share the same connection without `portalocker` collisions.
-- **Collection Setup:** Automatically initializes collection `news_articles` with `Distance.COSINE` and vector size 3072. If a legacy 768-dim collection is detected, it recreates it safely.
-- **Batch Storage:** `add_documents_to_qdrant()` embeds and uploads documents in batches of 16 chunks with RPM throttling.
-
-#### Phase 4: LangChain RAG Chain (`app/core/langchain_rag.py`)
-- **Dual-Layer Time-Filtered Retrieval:**
-  1. *Qdrant Native Filter:* Queries Qdrant with `qmodels.FieldCondition(key="metadata.published_timestamp", range=Range(gte=cutoff))`.
-  2. *In-Memory Safety Guard:* Verifies timestamps in-memory before formatting context to guarantee no stale news slips through.
-- **Context & Citation Formatter (`format_docs_with_citations`):**
-  - Formats retrieved chunks into numbered blocks:
-    ```text
-    [1] Title: Democrats launch Nvidia investigation...
-        Publisher: TechCrunch | Published: 2026-11-12 | Category: Technology
-        Excerpt: Congressional inquiry into Nvidia China sales...
-    ```
-  - Deduplicates articles by URL to assemble clean source metadata cards.
-- **Strict Anti-Hallucination Prompt:**
-  ```text
-  You are a precise, objective News Intelligence AI assistant.
-  Your goal is to answer the user's question using ONLY the provided verified news excerpts from the last 30 days.
-
-  CRITICAL RULES:
-  1. STRICT GROUNDING: Answer ONLY based on the facts provided in the Context.
-  2. INLINE CITATIONS: Every factual assertion MUST cite its source using [1], [2].
-  3. INSUFFICIENT INFORMATION: If facts are missing, respond EXACTLY with:
-     "I do not have verified news from the past 30 days to answer this question."
-  4. OBJECTIVE TONE: Summarize clearly without opinion or bias.
-  ```
-- **LCEL Chain:**
-  ```python
-  rag_chain = PROMPT_TEMPLATE | self.llm | StrOutputParser()
-  ```
-- **Model:** `ChatGoogleGenerativeAI(model="gemini-3.8-flash", temperature=0.2)`.
-
----
-
-### Strict 30-Day Retention & Anti-Hallucination Design
-
-The system implements a **three-tier temporal defense**:
-
-| Defense Tier | Where it Happens | How it Works |
+| Workflow | Entry Point | Exact Call Chain |
 | :--- | :--- | :--- |
-| **Tier 1: Ingestion Gate** | `app/ingestion/date_utils.py` | Before creating any Document, `parse_date_to_utc()` verifies `epoch_ts >= cutoff`. Missing/invalid dates or articles older than 30 days are discarded at the door. |
-| **Tier 2: Retrieval Gate** | `langchain_rag.py` | Qdrant vector queries enforce `Range(gte=now - 30d)`. A secondary in-memory filter rejects any chunk older than 30 days. |
-| **Tier 3: Daily Scheduled Purge** | `scheduler.py` | Every night at 00:00 UTC, a batch delete removes all vector points and DB rows where `published_timestamp < cutoff`. |
+| **Server Startup** | `backend/main.py` | `lifespan()` $\rightarrow$ `db.database.init_db()` $\rightarrow$ `core.scheduler.scheduler_manager.start_scheduler()` $\rightarrow$ `services.chat_service.get_rag_engine()`. |
+| **Sync / Stream Chat** | `api/routes_chat.py` | `routes_chat.py` $\rightarrow$ `controllers/chat_controller.py` $\rightarrow$ `services/chat_service.py` $\rightarrow$ `db/crud.py` (`save_chat_message`) + `core/langchain_rag.py` (`answer_question` / `stream_answer`). |
+| **Chat History** | `api/routes_chat.py` | `routes_chat.py` $\rightarrow$ `chat_controller.py` $\rightarrow$ `chat_service.py` (`get_session_history` / `delete_session_history`) $\rightarrow$ `db/models.py` (`ChatMessageModel`) & `db/crud.py` (`delete_chat_session`). |
+| **News & Trending** | `api/routes_news.py` | `routes_news.py` $\rightarrow$ `controllers/news_controller.py` $\rightarrow$ `services/news_service.py` $\rightarrow$ `utils/date_utils.py` (`get_cutoff_timestamp`) + `db/crud.py` (`get_recent_articles`, `get_recent_articles_paginated`) + `ingestion/feed_fetcher.py` (categories). |
+| **Manual / Scheduled Ingest** | `api/routes_admin.py` or APScheduler | `routes_admin.py` $\rightarrow$ `admin_controller.py` $\rightarrow$ `admin_service.py` $\rightarrow$ `scheduler.py` (`run_ingestion_pipeline`) $\rightarrow$ `crud.get_existing_article_ids` $\rightarrow$ `ingestion/pipeline.py` $\rightarrow$ `langchain_vector_store.add_documents_to_qdrant` $\rightarrow$ `crud.save_articles` & `crud.log_ingestion`. |
+| **30-Day Retention Cleanup** | `api/routes_admin.py` or `00:00 UTC` Cron | `scheduler.py` (`run_cleanup_pipeline`) $\rightarrow$ `langchain_vector_store.get_qdrant_client().delete(FilterSelector)` + `crud.delete_expired_articles(db, cutoff_timestamp)`. |
+| **Health & Stats** | `api/routes_health.py` | `routes_health.py` $\rightarrow$ `health_controller.py` $\rightarrow$ `health_service.py` $\rightarrow$ `db.execute(SELECT 1)` + `get_qdrant_client().get_collections()` / `get_collection()`. |
 
 ---
 
-## 5. Database Layer & Data Models
+## 6. Modular Ingestion Package (`app/ingestion/`)
 
-### Required Production Database Policy (`app/db/database.py`)
-PostgreSQL is the **strictly required** database for the application. To ensure enterprise data integrity and prevent split-brain storage or accidental data loss across container restarts, **automatic fallback to SQLite is completely disabled**. 
+| Module | Class / Key Functions | Responsibility |
+| :--- | :--- | :--- |
+| `feed_fetcher.py` | `FeedFetcher.load_feed_configs()`, `fetch_feed()` | Reads `feeds.yaml` and downloads RSS XML with browser-like headers (`12s` timeout). |
+| `deduplicator.py` | `canonicalize_url()`, `generate_article_id()`, `ArticleDeduplicator` | Strips tracking query params (`utm_*`, `fbclid`, `gclid`, `ref`, `source`, `feed`) and hashes canonical URL with SHA-256. |
+| `date_utils.py` | `parse_date_to_utc()`, `is_within_retention_window()` | Parses RSS dates with explicit `TZINFOS` (`UTC`, `GMT`, `Z`) and optional `FEED_TIMEZONES`; rejects missing, invalid, or >30-day timestamps. |
+| `text_cleaner.py` | `clean_html()`, `normalize_whitespace()` | Removes `<script>`, `<style>`, `<noscript>`, `<iframe>`, `<header>`, `<footer>` via BeautifulSoup and collapses whitespace. |
+| `content_extractor.py` | `ContentExtractor.extract_article()` | Extracts clean `title` and `summary`/`description` (falling back to `content` only if summary is empty), bounding long bodies around `600–800` chars at sentence boundaries. |
+| `document_builder.py` | `DocumentBuilder.build()` | Formats `page_content = f"{title}\n\n{body}"` and attaches `article_id`, `title`, `publisher`, `published_at`, `published_timestamp`, `url`, `category`. |
+| `chunker.py` | `ArticleChunker.split_documents()` | Splits `Document`s via `RecursiveCharacterTextSplitter` (`chunk_size=700`, `chunk_overlap=100`) and tags each chunk with `chunk_id = "{article_id}_{i}"`. |
+| `pipeline.py` | `NewsIngestionPipeline` | Orchestrates fetch $\rightarrow$ dedup $\rightarrow$ date gate $\rightarrow$ extract $\rightarrow$ build $\rightarrow$ chunk with optional `categories` filter. |
 
-On startup, `init_db()` performs a pre-flight connection test against the configured `DATABASE_URL`. If PostgreSQL is unavailable (e.g., service stopped, incorrect credentials, port unreachable), the application logs a detailed `[FATAL DATABASE ERROR]` and immediately aborts startup with a `RuntimeError` rather than silently switching databases.
+---
 
-### Relational Schema Models (`app/db/models.py`)
+## 7. Vector Store & Hybrid RAG Engine (`app/core/`)
+
+### Vector Store (`langchain_vector_store.py`)
+- **Singletons:** Module-level `_qdrant_client`, `_vector_store`, and `_embeddings` prevent local Qdrant file lock collisions across threads.
+- **Collection Auto-Alignment:** `get_vector_store()` verifies existing collection vector dimensions against `settings.EMBEDDING_DIMENSION` (`1024`) and recreates `news_articles` (`Distance.COSINE`) if mismatched.
+- **`RobustJinaEmbeddings`:**
+  - Sends `task="retrieval.passage"` for document ingestion and `task="retrieval.query"` for user questions when using `v3` models.
+  - Accumulates `usage.total_tokens` into `total_tokens_used` and returns `StorageResult(chunks_stored, tokens_used)` (supporting tuple unpacking and `int` comparisons).
+  - Fails immediately on `400/401/403/404`; retries up to `max_retries=4` on `429` (respecting `Retry-After` + `0.5–1.5s` jitter), `500/502/503/504`, `Timeout`, and `ConnectionError`.
+
+### Hybrid RAG (`langchain_rag.py`)
+- **Category & Keyword Extraction:** Maps query words like `"politics"`, `"sports"`, `"tech"`, `"finance"`, `"world news"` via `CATEGORY_KEYWORDS` and strips `QUERY_STOPWORDS`.
+- **Dual Retrieval & Broadening:**
+  1. Searches Qdrant (`k = top_k * 2`) filtered by `metadata.published_timestamp >= cutoff_ts` and optional `metadata.category`.
+  2. Filters by `SIMILARITY_THRESHOLD` (`0.25`)—bypassing score thresholding when the query is a broad category request with no extra keywords—and deduplicates by `article_id`.
+  3. If `< top_k` results remain, calls `crud.search_articles_for_rag()` in PostgreSQL (and retries without category restriction if category + keyword search yields `0` rows).
+- **Formatting & LLM Execution:**
+  - `format_docs_for_bullet_links()` formats each matched document (`Article`, `Source`, `URL`, `Excerpt` capped at 450 chars).
+  - `PROMPT_TEMPLATE | llm` invokes Gemini without `StrOutputParser` so LangChain's `usage_metadata` is preserved for per-prompt token logging (`input_tokens`, `output_tokens`, `total_tokens`).
+
+---
+
+## 8. Database Layer & Models (`app/db/`)
+
+PostgreSQL is strictly required (`app/db/database.py`). `create_engine` enforces `postgresql+psycopg://` with `pool_pre_ping=True` and `pool_recycle=300`, and `init_db()` fails startup if `SELECT`/connection pre-flight fails.
 
 ```mermaid
 erDiagram
     articles {
-        string article_id PK
+        string article_id PK "SHA-256 canonical URL hash"
         string title
         text content
         text summary
         string publisher
         datetime published_at
-        float published_timestamp
-        string category
+        float published_timestamp "Indexed UTC epoch"
+        string category "Indexed"
         string article_url
         string author
         string image_url
@@ -300,7 +304,7 @@ erDiagram
         int total_fetched
         int new_articles_ingested
         int duplicates_skipped
-        string status
+        string status "SUCCESS / PARTIAL_FAILURE / FAILED"
         text failed_feeds
         float duration_seconds
     }
@@ -315,92 +319,69 @@ erDiagram
     chat_messages {
         int id PK
         string session_id FK
-        string role
+        string role "user / assistant"
         text content
         json sources
         datetime created_at
     }
 
-    chat_sessions ||--o{ chat_messages : "contains"
+    chat_sessions ||--o{ chat_messages : "cascade delete"
 ```
 
 ---
 
-## 6. Automated Scheduler & Retention Management
+## 9. Scheduler, Config & API Reference
 
-Implemented in `backend/app/core/scheduler.py` via `APScheduler`:
+### Automated Scheduler (`app/core/scheduler.py`)
+- **`recurring_news_ingestion`:** `IntervalTrigger(hours=settings.INGESTION_INTERVAL_HOURS)` (default `12` hours).
+- **`daily_retention_cleanup`:** `CronTrigger(hour=0, minute=0, timezone="UTC")` purging `< cutoff_timestamp` from Qdrant and PostgreSQL.
 
-1. **Periodic Ingestion Job (`recurring_news_ingestion`):**
-   - **Trigger:** `IntervalTrigger(hours=12)` (configurable via `INGESTION_INTERVAL_HOURS`).
-   - Fetches existing article IDs from the database to avoid duplicate work.
-   - Fetches fresh articles from `feeds.yaml`.
-   - Embeds new chunks into Qdrant.
-   - Saves parent article metadata to SQLite/PostgreSQL.
-   - Records run statistics in `ingestion_logs`.
+### Key Configuration (`app/config.py`)
 
-2. **Daily 30-Day Retention Purge Job (`daily_retention_cleanup`):**
-   - **Trigger:** `CronTrigger(hour=0, minute=0, timezone="UTC")`.
-   - Computes `cutoff_timestamp = now - 30 days`.
-   - Deletes vectors from Qdrant via `qmodels.FilterSelector`.
-   - Executes `DELETE FROM articles WHERE published_timestamp < cutoff_timestamp`.
-
-3. **FastAPI Lifespan Integration (`main.py`):**
-   - On server startup, `lifespan` initializes database tables and starts `scheduler_manager.start_scheduler()`.
-   - On server shutdown, it cleanly stops the background scheduler without hanging worker threads.
-
----
-
-## 7. Configuration & Environment Variables
-
-Managed by `app/config.py` using `pydantic-settings` to parse the root `.env` file:
-
-| Variable | Default Value | Description |
+| Setting | Default | Purpose |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | *(Required)* | Google Gemini API Key for Embeddings and Chat. |
-| `GEMINI_MODEL` | `gemini-3.8-flash` | LLM model for RAG question answering. |
-| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Embedding model producing 3072-dim vectors. |
-| `EMBEDDING_DIMENSION` | `3072` | Vector size configured in Qdrant collection. |
-| `DATABASE_URL` | `sqlite:///./data/news.db` | Database connection string (PostgreSQL or SQLite). |
-| `QDRANT_STORAGE_PATH` | `data/qdrant` | Local on-disk directory for embedded Qdrant. |
-| `QDRANT_COLLECTION_NAME` | `news_articles` | Name of the Qdrant vector collection. |
-| `RETENTION_DAYS` | `30` | Strict temporal retention limit in days. |
-| `INGESTION_INTERVAL_HOURS`| `12` | Frequency of automated RSS background sync. |
+| `DATABASE_URL` | `""` *(required)* | PostgreSQL connection string |
+| `GEMINI_API_KEY` | `""` *(required)* | Google Gemini API key |
+| `JINA_API_KEY` | `""` *(required)* | Jina AI embeddings API key |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Primary chat model |
+| `GEMINI_FALLBACK_MODEL` | `gemini-3.1-flash-lite` | Fallback chat model on primary failure |
+| `GEMINI_MAX_OUTPUT_TOKENS` | `512` | Max generated tokens per reply |
+| `EMBEDDING_MODEL_NAME` / `DIMENSION` | `jina-embeddings-v3` / `1024` | Embedding model and vector size |
+| `QDRANT_URL` / `QDRANT_STORAGE_PATH` | `""` / `backend/data/qdrant` | Remote Qdrant URL or local disk store |
+| `RETENTION_DAYS` | `30` | Strict news freshness horizon |
+| `INGESTION_INTERVAL_HOURS` | `12` | Automated RSS sync interval |
+| `MAX_ARTICLES_PER_INGEST` | `None` | Optional cap (`None` = ingest all feeds) |
+| `INGESTION_BATCH_SIZE` / `DELAY` | `16` / `1.0` | Embedding batch size and sleep delay (sec) |
+| `TOP_K_RETRIEVAL` / `SIMILARITY_THRESHOLD` | `6` / `0.25` | Retrieval count and minimum similarity score |
+
+### Configured Feeds (`backend/feeds.yaml`)
+15 feeds across 7 categories: **Technology** (TechCrunch, The Verge, Ars Technica), **Business** (BBC Business, CNBC Top News, Economic Times), **World News** (BBC World News, Al Jazeera English), **Politics** (The Hindu), **Science** (Science Daily, Phys.org), **Sports** (BBC Sport, ESPN), and **Entertainment** (BBC Entertainment & Arts, Variety).
+
+### API Endpoints
+- **Chat (`routes_chat.py`):** `POST /api/chat`, `POST /api/chat/stream`, `GET /api/chat/history/{session_id}`, `DELETE /api/chat/history/{session_id}`
+- **News (`routes_news.py`):** `GET /api/news`, `GET /api/news/trending`, `GET /api/news/categories`
+- **Admin (`routes_admin.py`):** `POST /api/admin/trigger-ingest` (`?categories=...`), `POST /api/admin/trigger-cleanup`, `GET /api/admin/feeds`
+- **Health (`routes_health.py`):** `GET /api/health`, `GET /api/stats`
 
 ---
 
-## 8. CLI Commands & Verification Runbook
+## 10. CLI Runbook & Verification Tests
 
-### Activate Virtual Environment
 ```powershell
-cd backend
+# 1. Activate virtualenv (from backend/)
 .\.venv\Scripts\Activate.ps1
-```
 
-### Start the Development API Server
-```powershell
+# 2. Start FastAPI server (http://127.0.0.1:8000/docs)
 python main.py
-```
-- Swagger UI Documentation: `http://localhost:8000/docs`
-- ReDoc Alternative: `http://localhost:8000/redoc`
-- Health Endpoint: `http://localhost:8000/api/health`
 
-### Run Built-in Phase Verification Suites
-Each core module contains a standalone `if __name__ == "__main__":` block for testing without external runners:
-
-```powershell
-# 1. Verify LangChain Ingestion & 30-day chunking
-python backend/test_phase2.py
-
-# 2. Verify Qdrant Vector Store & 3072-dim Google Embeddings
-python -m app.core.langchain_vector_store
-
-# 3. Verify LangChain RAG Engine (Grounding & Citations)
-python -m app.core.langchain_rag
-
-# 4. Verify Scheduler & 30-day Retention Cleanup
-python -m app.core.scheduler
-
-# 5. Verify All FastAPI Endpoints (TestClient suite)
+# 3. Run endpoint smoke test
 python main.py --test
-```
 
+# 4. Run pytest suite (from project root)
+$env:PYTHONPATH="backend"; pytest backend/tests/test_ingestion_modules.py backend/tests/test_extraction.py backend/tests/test_rag.py
+
+# 5. Standalone module checks (from backend/)
+python -m app.core.langchain_vector_store
+python -m app.core.langchain_rag
+python -m app.core.scheduler
+```
