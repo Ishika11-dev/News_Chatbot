@@ -1,40 +1,10 @@
-import pytest
 from datetime import datetime, timezone, timedelta
-from app.core.preprocessor import TextPreprocessor
-from app.core.rss_parser import RSSParser
 from app.utils.date_utils import (
-    parse_date_to_utc,
     datetime_to_epoch,
     is_within_retention_window,
-    get_cutoff_timestamp
+    get_cutoff_timestamp,
 )
 
-def test_text_preprocessor_html_cleaning():
-    html_input = "<p>This is a <b>great</b> news article.<script>alert('test')</script></p>"
-    cleaned = TextPreprocessor.clean_html(html_input)
-    assert "alert" not in cleaned
-    assert "This is a great news article." in cleaned
-
-def test_text_preprocessor_whitespace():
-    raw = "Headline \n\n with   irregular   spaces \xa0 and tabs.\t"
-    normalized = TextPreprocessor.normalize_whitespace(raw)
-    assert normalized == "Headline with irregular spaces and tabs."
-
-def test_article_validation():
-    title, summary, content, is_valid = TextPreprocessor.clean_article(
-        raw_title="Short",
-        raw_summary="Too short",
-        raw_content="Tiny"
-    )
-    assert not is_valid
-
-    title, summary, content, is_valid = TextPreprocessor.clean_article(
-        raw_title="AI Startup Raises Record $100M in Series A Round",
-        raw_summary="A major breakthrough in autonomous AI agents has led to unprecedented investor interest.",
-        raw_content="A major breakthrough in autonomous AI agents has led to unprecedented investor interest worldwide."
-    )
-    assert is_valid
-    assert "AI Startup" in title
 
 def test_date_utils_30_day_window():
     now_utc = datetime.now(timezone.utc)
@@ -47,11 +17,3 @@ def test_date_utils_30_day_window():
     cutoff = get_cutoff_timestamp(retention_days=30)
     assert datetime_to_epoch(recent_date) >= cutoff
     assert datetime_to_epoch(old_date) < cutoff
-
-def test_rss_parser_feeds_config():
-    parser = RSSParser()
-    assert len(parser.feeds) > 0
-    names = [f.name for f in parser.feeds]
-    assert "TechCrunch" in names
-    assert "BBC News" in [f.publisher for f in parser.feeds]
-

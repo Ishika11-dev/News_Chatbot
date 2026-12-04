@@ -85,11 +85,10 @@ backend/
 │   │   └── health_service.py            # Live Postgres/Qdrant probes & 30-day vector/article stats
 │   │
 │   ├── core/                            # Core AI, Vector, and Scheduling Engines
+│   │   ├── embeddings.py                # RobustJinaEmbeddings (Jina v3 client, Retry-After, jitter, token tracking)
 │   │   ├── langchain_rag.py             # LangChainNewsRAG (Qdrant + PG hybrid retrieval, Gemini, SSE)
-│   │   ├── langchain_vector_store.py    # Qdrant singleton, RobustJinaEmbeddings, batched add_documents_to_qdrant
-│   │   ├── scheduler.py                 # NewsSchedulerManager (APScheduler 12h ingest + 00:00 UTC cleanup)
-│   │   ├── preprocessor.py              # Legacy helper (used only by tests/test_extraction.py)
-│   │   └── rss_parser.py                # Legacy helper (used only by tests/test_extraction.py)
+│   │   ├── langchain_vector_store.py    # Qdrant singleton, collection alignment, batched add_documents_to_qdrant
+│   │   └── scheduler.py                 # NewsSchedulerManager (APScheduler 12h ingest + 00:00 UTC cleanup)
 │   │
 │   ├── ingestion/                       # Active Modular Ingestion Package
 │   │   ├── __init__.py                  # Package exports
@@ -254,10 +253,10 @@ sequenceDiagram
 
 ## 7. Vector Store & Hybrid RAG Engine (`app/core/`)
 
-### Vector Store (`langchain_vector_store.py`)
-- **Singletons:** Module-level `_qdrant_client`, `_vector_store`, and `_embeddings` prevent local Qdrant file lock collisions across threads.
+### Embeddings & Vector Store (`embeddings.py` & `langchain_vector_store.py`)
+- **Singletons:** Module-level `_embeddings`, `_qdrant_client`, and `_vector_store` prevent redundant API setup and local Qdrant file lock collisions across threads.
 - **Collection Auto-Alignment:** `get_vector_store()` verifies existing collection vector dimensions against `settings.EMBEDDING_DIMENSION` (`1024`) and recreates `news_articles` (`Distance.COSINE`) if mismatched.
-- **`RobustJinaEmbeddings`:**
+- **`RobustJinaEmbeddings` (`app/core/embeddings.py`):**
   - Sends `task="retrieval.passage"` for document ingestion and `task="retrieval.query"` for user questions when using `v3` models.
   - Accumulates `usage.total_tokens` into `total_tokens_used` and returns `StorageResult(chunks_stored, tokens_used)` (supporting tuple unpacking and `int` comparisons).
   - Fails immediately on `400/401/403/404`; retries up to `max_retries=4` on `429` (respecting `Retry-After` + `0.5–1.5s` jitter), `500/502/503/504`, `Timeout`, and `ConnectionError`.
