@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import List, Optional, Any, Tuple, Dict
+from typing import List, Optional, Any, Tuple, Dict, Set
 import time
 import random
 import requests
@@ -27,11 +27,20 @@ class StorageResult(tuple):
     """
     Tuple containing (chunks_stored, tokens_used).
     Supports unpacking: `stored_count, tokens_used = add_documents_to_qdrant(...)`
-    Supports named access: `result.chunks_stored`, `result.tokens_used`
+    Supports named access: `result.chunks_stored`, `result.tokens_used`, `result.stored_article_ids`
     Supports integer comparison for full backward compatibility: `if result == 0:`
     """
-    def __new__(cls, chunks_stored: int, tokens_used: int):
-        return super().__new__(cls, (chunks_stored, tokens_used))
+    def __new__(
+        cls,
+        chunks_stored: int,
+        tokens_used: int,
+        stored_article_ids: Optional[Set[str]] = None,
+        failed_article_ids: Optional[Set[str]] = None,
+    ):
+        instance = super().__new__(cls, (chunks_stored, tokens_used))
+        instance.stored_article_ids = set(stored_article_ids) if stored_article_ids is not None else set()
+        instance.failed_article_ids = set(failed_article_ids) if failed_article_ids is not None else set()
+        return instance
 
     @property
     def chunks_stored(self) -> int:
@@ -318,6 +327,8 @@ def add_documents_to_qdrant(
 
     total_added = 0
     errors: List[str] = []
+    attempted_article_ids: Set[str] = set()
+    failed_article_ids: Set[str] = set()
     total_batches = (len(documents) + effective_batch_size - 1) // effective_batch_size
 
     print(f"[*] Embedding and storing {len(documents)} document chunks in Qdrant using {settings.EMBEDDING_MODEL_NAME} "
@@ -325,16 +336,23 @@ def add_documents_to_qdrant(
 
     for idx, i in enumerate(range(0, len(documents), effective_batch_size), start=1):
         batch = documents[i : i + effective_batch_size]
+        batch_article_ids = {
+            (doc.metadata or {}).get("article_id")
+            for doc in batch
+            if (doc.metadata or {}).get("article_id")
+        }
         batch_tokens_before = getattr(embeddings, "total_tokens_used", 0)
         t_start = time.time()
         try:
             vector_store.add_documents(batch)
             total_added += len(batch)
+            attempted_article_ids.update(batch_article_ids)
             batch_tokens = getattr(embeddings, "total_tokens_used", 0) - batch_tokens_before
             elapsed = time.time() - t_start
             print(f"    -> [Batch {idx}/{total_batches}] Saved {len(batch)} chunks ({total_added}/{len(documents)} total) | "
                   f"Tokens: {batch_tokens} | Elapsed: {elapsed:.2f}s")
         except Exception as e:
+            failed_article_ids.update(batch_article_ids)
             err_msg = f"Batch {idx}/{total_batches} failed: {e}"
             print(f"[!] {err_msg}")
             errors.append(err_msg)
@@ -344,13 +362,19 @@ def add_documents_to_qdrant(
             time.sleep(effective_delay)
 
     total_tokens = getattr(embeddings, "total_tokens_used", 0) - tokens_before
+    stored_article_ids = attempted_article_ids - failed_article_ids
 
     # If completely failed to store anything, raise so the scheduler knows
     if documents and total_added == 0:
         raise RuntimeError(f"Qdrant vector storage completely failed: {'; '.join(errors)}")
 
     print(f"[✓] Successfully stored {total_added}/{len(documents)} document chunks in Qdrant | Total tokens consumed: {total_tokens}")
-    return StorageResult(total_added, total_tokens)
+    return StorageResult(
+        total_added,
+        total_tokens,
+        stored_article_ids=stored_article_ids,
+        failed_article_ids=failed_article_ids,
+    )
 
 # ==============================================================================
 # Standalone Manual Test Block (Runs only when executed directly)

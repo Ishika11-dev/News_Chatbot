@@ -17,7 +17,7 @@ from qdrant_client.http import models as qmodels
 
 from app.config import settings
 from app.ingestion import NewsIngestionPipeline
-from app.core.langchain_vector_store import get_vector_store, get_qdrant_client, add_documents_to_qdrant
+from app.core.langchain_vector_store import get_qdrant_client, add_documents_to_qdrant
 from app.db.database import SessionLocal, init_db
 from app.db.crud import (
     get_existing_article_ids,
@@ -86,7 +86,8 @@ class NewsSchedulerManager:
 
             # 4. Embed and store chunks in Qdrant Vector Store
             try:
-                stored_count, tokens_used = add_documents_to_qdrant(chunked_docs)
+                storage_result = add_documents_to_qdrant(chunked_docs)
+                stored_count, tokens_used = storage_result
                 stats.total_chunks_stored = stored_count
                 stats.total_tokens_used = tokens_used
             except Exception as e:
@@ -110,14 +111,37 @@ class NewsSchedulerManager:
                 log_ingestion(db, stats, status="FAILED")
                 return stats
 
-            # 5. Save parent article records in relational DB only if chunks stored
+            # 5. Filter to articles whose chunks were ALL stored in Qdrant (leave failed ones for retry)
+            stored_article_ids: Optional[Set[str]] = getattr(storage_result, "stored_article_ids", None)
+            if stored_count < len(chunked_docs):
+                if stored_article_ids is not None:
+                    docs_to_persist = [
+                        doc for doc in parent_docs
+                        if doc.metadata.get("article_id") in stored_article_ids
+                    ]
+                else:
+                    docs_to_persist = []
+                logger.warning(
+                    f"Partial Qdrant storage ({stored_count}/{len(chunked_docs)} chunks). "
+                    f"Persisting {len(docs_to_persist)}/{len(parent_docs)} fully-indexed articles; "
+                    "skipping failed articles so they are retried on the next run."
+                )
+            else:
+                docs_to_persist = parent_docs
+
             cleaned_articles: List[CleanedArticle] = []
-            for doc in parent_docs:
+            for doc in docs_to_persist:
                 meta = doc.metadata
+                try:
+                    published_ts = float(meta["published_timestamp"])
+                except (KeyError, TypeError, ValueError):
+                    logger.warning(f"Skipping article '{meta.get('article_id')}' due to invalid published_timestamp.")
+                    continue
+
                 try:
                     pub_dt = datetime.fromisoformat(meta["published_at"])
                 except Exception:
-                    pub_dt = datetime.now(timezone.utc)
+                    pub_dt = datetime.fromtimestamp(published_ts, tz=timezone.utc)
 
                 cleaned_articles.append(
                     CleanedArticle(
@@ -127,13 +151,13 @@ class NewsSchedulerManager:
                         summary=doc.page_content[:300],
                         publisher=meta["publisher"],
                         published_at=pub_dt,
-                        published_timestamp=float(meta["published_timestamp"]),
+                        published_timestamp=published_ts,
                         category=meta["category"],
                         article_url=meta["url"]
                     )
                 )
 
-            saved = save_articles(db, cleaned_articles)
+            saved = save_articles(db, cleaned_articles) if cleaned_articles else 0
             stats.new_articles_ingested = saved
             stats.duration_seconds = round(time.time() - start_time, 2)
 
@@ -175,6 +199,7 @@ class NewsSchedulerManager:
 
         # 1. Purge expired vectors from Qdrant
         qdrant_status = "SUCCESS"
+        qdrant_ok = False
         try:
             client = get_qdrant_client()
             client.delete(
@@ -190,21 +215,25 @@ class NewsSchedulerManager:
                     )
                 )
             )
+            qdrant_ok = True
             logger.info(f"Qdrant purge completed for articles before {cutoff_date.isoformat()}.")
         except Exception as e:
-            logger.warning(f"Notice while purging Qdrant vectors: {e}")
-            qdrant_status = f"NOTICE: {e}"
+            logger.error(f"Qdrant purge failed: {e}")
+            qdrant_status = f"FAILED: {e}"
 
-        # 2. Purge expired articles from relational database
-        db = SessionLocal()
+        # 2. Purge expired articles from relational database only if Qdrant purge succeeded
         deleted_db = 0
-        try:
-            deleted_db = delete_expired_articles(db, cutoff_timestamp=cutoff_timestamp)
-            logger.info(f"Purged {deleted_db} expired articles from database.")
-        except Exception as e:
-            logger.error(f"Error cleaning relational DB: {e}")
-        finally:
-            db.close()
+        if not qdrant_ok:
+            logger.error("Skipping relational DB expiration cleanup because Qdrant vector purge failed.")
+        else:
+            db = SessionLocal()
+            try:
+                deleted_db = delete_expired_articles(db, cutoff_timestamp=cutoff_timestamp)
+                logger.info(f"Purged {deleted_db} expired articles from database.")
+            except Exception as e:
+                logger.error(f"Error cleaning relational DB: {e}")
+            finally:
+                db.close()
 
         return {
             "cutoff_timestamp": cutoff_timestamp,
