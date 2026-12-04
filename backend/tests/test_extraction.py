@@ -1,7 +1,6 @@
 import pytest
 from datetime import datetime, timezone, timedelta
 from app.core.preprocessor import TextPreprocessor
-from app.core.deduplicator import ArticleDeduplicator
 from app.core.rss_parser import RSSParser
 from app.utils.date_utils import (
     parse_date_to_utc,
@@ -36,23 +35,6 @@ def test_article_validation():
     )
     assert is_valid
     assert "AI Startup" in title
-
-def test_url_canonicalization_and_deduplication():
-    url1 = "https://www.theverge.com/tech/news?utm_source=twitter&utm_medium=social"
-    url2 = "https://www.theverge.com/tech/news"
-
-    clean_url1 = ArticleDeduplicator.canonicalize_url(url1)
-    clean_url2 = ArticleDeduplicator.canonicalize_url(url2)
-    assert clean_url1 == clean_url2
-
-    id1 = ArticleDeduplicator.generate_article_id(clean_url1)
-    id2 = ArticleDeduplicator.generate_article_id(clean_url2)
-    assert id1 == id2
-
-    dedup = ArticleDeduplicator()
-    assert not dedup.is_duplicate(id1)
-    dedup.register_seen(id1)
-    assert dedup.is_duplicate(id1)
 
 def test_date_utils_30_day_window():
     now_utc = datetime.now(timezone.utc)

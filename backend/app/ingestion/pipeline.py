@@ -20,7 +20,7 @@ class NewsIngestionPipeline:
     and chunk news articles into LangChain Documents.
     """
 
-    def __init__(
+    def __init__( #constructor
         self,
         feeds_config_path: str = "feeds.yaml",
         retention_days: int = 30,
@@ -92,7 +92,7 @@ class NewsIngestionPipeline:
 
                 # 30-Day Retention Validation & Date Parsing
                 raw_date = entry.get("published") or entry.get("pubDate") or entry.get("updated")
-                iso_date, epoch_ts = parse_date_to_utc(raw_date)
+                iso_date, epoch_ts = parse_date_to_utc(raw_date,feed_id=feed_name)
 
                 # Skip articles with missing, invalid, or expired publication dates
                 if iso_date is None or epoch_ts is None or not is_within_retention_window(epoch_ts, retention_days=self.retention_days):
@@ -104,7 +104,7 @@ class NewsIngestionPipeline:
                 if len(title) < 5 or len(body) < 30:
                     continue
 
-                dedup.mark_seen(article_id)
+               
 
                 # Build Document with standardized metadata
                 doc = self.builder.build(
@@ -118,6 +118,7 @@ class NewsIngestionPipeline:
                     category=category
                 )
                 documents.append(doc)
+                dedup.mark_seen(article_id)
 
         return documents
 

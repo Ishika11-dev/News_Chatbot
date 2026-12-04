@@ -88,7 +88,6 @@ backend/
 │   │   ├── langchain_rag.py             # LangChainNewsRAG (Qdrant + PG hybrid retrieval, Gemini, SSE)
 │   │   ├── langchain_vector_store.py    # Qdrant singleton, RobustJinaEmbeddings, batched add_documents_to_qdrant
 │   │   ├── scheduler.py                 # NewsSchedulerManager (APScheduler 12h ingest + 00:00 UTC cleanup)
-│   │   ├── deduplicator.py              # Legacy helper (used only by tests/test_extraction.py)
 │   │   ├── preprocessor.py              # Legacy helper (used only by tests/test_extraction.py)
 │   │   └── rss_parser.py                # Legacy helper (used only by tests/test_extraction.py)
 │   │

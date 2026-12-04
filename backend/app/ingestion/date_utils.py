@@ -1,3 +1,16 @@
+"""S Feed Entry
+Publication date received from the news source
+             ->
+1. parse_date_to_utc()
+
+Parses the date and converts it into UTC.
+             ->
+2. get_cutoff_timestamp()
+
+Calculates the 30-day cutoff.
+             ->
+3. is_within_retention_window()
+Checks whether the article is recent enough."""
 
 import logging
 import math

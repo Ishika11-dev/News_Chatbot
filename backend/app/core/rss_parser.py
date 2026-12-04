@@ -6,7 +6,7 @@ from pathlib import Path
 
 from app.schemas.news import FeedConfig, CleanedArticle
 from app.core.preprocessor import TextPreprocessor
-from app.core.deduplicator import ArticleDeduplicator
+from app.ingestion.deduplicator import ArticleDeduplicator, canonicalize_url, generate_article_id
 from app.utils.date_utils import parse_date_to_utc, datetime_to_epoch, is_within_retention_window
 from app.utils.logger import logger
 from app.config import settings
@@ -83,10 +83,10 @@ class RSSParser:
                 link = entry.get("link", "").strip()
                 if not link:
                     continue
-                canonical_url = ArticleDeduplicator.canonicalize_url(link)
-                article_id = ArticleDeduplicator.generate_article_id(canonical_url, entry.get("title"))
+                canonical_url = canonicalize_url(link)
+                article_id = generate_article_id(canonical_url)
 
-                if deduplicator and deduplicator.is_duplicate(article_id):
+                if deduplicator and deduplicator.is_seen(article_id):
                     continue
 
                 published_raw = entry.get("published") or entry.get("pubDate") or entry.get("updated")
@@ -131,7 +131,7 @@ class RSSParser:
                 )
 
                 if deduplicator:
-                    deduplicator.register_seen(article_id)
+                    deduplicator.mark_seen(article_id)
 
                 articles.append(article)
 

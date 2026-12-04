@@ -6,7 +6,7 @@ from app.db.database import Base
 class ArticleModel(Base):
     __tablename__ = "articles"
 
-    article_id = Column(String(64), primary_key=True, index=True)
+    article_id = Column(String(64), unique=True, primary_key=True, index=True)
     title = Column(String(512), nullable=False)
     content = Column(Text, nullable=False)
     summary = Column(Text, nullable=True)

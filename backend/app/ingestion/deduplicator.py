@@ -1,5 +1,5 @@
 """
-URL canonicalization and SHA-256 article identifier generation.
+URL canonicalization and SHA-256 article identifier generation.To ensure same news article is not ingested multiple times just because it has different tracking parameters in its URL.
 """
 
 import hashlib
@@ -13,7 +13,8 @@ TRACKING_PARAMS = {
 
 
 def canonicalize_url(url: str) -> str:
-    """Strips tracking query parameters and standardizes the URL."""
+    """Strips tracking query parameters and standardizes the URL.
+    Converts different versions of the same article URL into a standardized URL."""
     if not url:
         return ""
     url = url.strip()

@@ -18,6 +18,7 @@ class DocumentBuilder:
         published_timestamp: float,
         url: str,
         category: str
+        
     ) -> Document:
         """
         Creates a LangChain Document with formatted page_content
@@ -32,7 +33,8 @@ class DocumentBuilder:
             "published_at": published_at,
             "published_timestamp": float(published_timestamp),
             "url": url,
-            "category": category
+            "category": category,
+            "summary" : body
         }
 
         return Document(page_content=page_content, metadata=metadata)
